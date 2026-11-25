@@ -1,6 +1,6 @@
 # Complice
 
-Send your partner a mood ("poke"); theirs shows on your home screen widget.
+Share your mood and view-once photos with your partner; their mood shows on your home screen widget.
 
 ## Server (Rust)
 
@@ -11,8 +11,8 @@ cargo test
 
 Every request carries the couple code as `Authorization: Bearer <code>` (16-64 of `A-Z a-z 0-9 - _`); a code holds at most two names.
 
-- `POST /pokes` `{"from":"Ana","mood":"🥰","note":"optional"}`
-- `GET  /pokes?me=Ana` → partner's latest poke or `null`
+- `POST /moods` `{"from":"Ana","mood":"🥰","note":"optional"}`
+- `GET  /moods?me=Ana` → partner's latest mood or `null`
 
 In production the data file is encrypted with OpenBao transit key `complice` (`BAO_ADDR` set): the server logs in
 with its Kubernetes ServiceAccount (role `complice`), and refuses to start if it can't decrypt.

@@ -1,4 +1,4 @@
-//! Complice: each person posts their current mood ("poke") and view-once photos for their partner.
+//! Complice: each person posts their current mood and view-once photos for their partner.
 //! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
 //! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
 //! A new photo triggers an APNs push to the partner; the APNs key is read from OpenBao KV.
@@ -23,7 +23,7 @@ use std::{
 use tokio::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Poke {
+struct Mood {
     from: String,
     mood: String,
     #[serde(default)]
@@ -46,7 +46,7 @@ struct Photo {
 const KEEP_OPENED: usize = 20;
 
 #[derive(Deserialize)]
-struct NewPoke {
+struct NewMood {
     from: String,
     mood: String,
     #[serde(default)]
@@ -77,8 +77,8 @@ struct Sender {
     from: String,
 }
 
-/// couple code -> name -> latest poke sent by that name
-type Couples = HashMap<String, HashMap<String, Poke>>;
+/// couple code -> name -> latest mood sent by that name
+type Couples = HashMap<String, HashMap<String, Mood>>;
 
 /// Everything persisted, encrypted as one blob. Fields are required on purpose: a file in the
 /// older format (a bare `Couples` map) must fail to parse as `Store` rather than load as empty.
@@ -150,7 +150,7 @@ async fn main() {
     }
 
     let router = Router::new()
-        .route("/pokes", get(partner_poke).post(send_poke))
+        .route("/moods", get(partner_mood).post(send_mood))
         .route("/photos", get(pending_photos).post(send_photo))
         .route("/photos/sent", get(sent_photos))
         .route("/devices", post(register_device))
@@ -165,22 +165,22 @@ async fn main() {
     axum::serve(listener, router).await.unwrap();
 }
 
-async fn send_poke(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Json<NewPoke>) -> Result<StatusCode, Error> {
+async fn send_mood(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Json<NewMood>) -> Result<StatusCode, Error> {
     let code = couple_code(&headers)?;
     check_name(&p.from)?;
     if p.mood.is_empty() || p.mood.chars().count() > 16 || p.note.chars().count() > 140 {
         return Err((StatusCode::BAD_REQUEST, "mood must be 1-16 characters, note at most 140"));
     }
-    let poke = Poke { from: p.from.trim().into(), mood: p.mood, note: p.note, at: now() };
+    let entry = Mood { from: p.from.trim().into(), mood: p.mood, note: p.note, at: now() };
 
     let mut store = app.store.lock().await;
-    record(&mut store.couples, code, poke).map_err(|e| (StatusCode::CONFLICT, e))?;
+    record(&mut store.couples, code, entry).map_err(|e| (StatusCode::CONFLICT, e))?;
     app.save(&store).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The partner's latest poke, or `null` when they haven't poked yet.
-async fn partner_poke(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Option<Poke>>, Error> {
+/// The partner's latest mood, or `null` when they haven't shared one yet.
+async fn partner_mood(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Option<Mood>>, Error> {
     let code = couple_code(&headers)?;
     check_name(&me)?;
     Ok(Json(partner(&app.store.lock().await.couples, code, me.trim()).cloned()))
@@ -403,15 +403,15 @@ fn is_full(couples: &Couples, code: &str, name: &str) -> bool {
     couples.get(code).is_some_and(|m| m.len() >= 2 && !m.contains_key(name))
 }
 
-fn record(couples: &mut Couples, code: &str, poke: Poke) -> Result<(), &'static str> {
-    if is_full(couples, code, &poke.from) {
+fn record(couples: &mut Couples, code: &str, entry: Mood) -> Result<(), &'static str> {
+    if is_full(couples, code, &entry.from) {
         return Err(FULL);
     }
-    couples.entry(code.to_string()).or_default().insert(poke.from.clone(), poke);
+    couples.entry(code.to_string()).or_default().insert(entry.from.clone(), entry);
     Ok(())
 }
 
-fn partner<'a>(couples: &'a Couples, code: &str, me: &str) -> Option<&'a Poke> {
+fn partner<'a>(couples: &'a Couples, code: &str, me: &str) -> Option<&'a Mood> {
     couples.get(code)?.iter().find(|(name, _)| *name != me).map(|(_, p)| p)
 }
 
@@ -502,8 +502,8 @@ impl Bao {
 mod tests {
     use super::*;
 
-    fn poke(from: &str, mood: &str) -> Poke {
-        Poke { from: from.into(), mood: mood.into(), note: String::new(), at: 0 }
+    fn entry(from: &str, mood: &str) -> Mood {
+        Mood { from: from.into(), mood: mood.into(), note: String::new(), at: 0 }
     }
 
     #[test]
@@ -511,16 +511,16 @@ mod tests {
         let mut c = Couples::default();
         assert_eq!(partner(&c, "code1234", "ana"), None);
 
-        record(&mut c, "code1234", poke("ana", "😊")).unwrap();
+        record(&mut c, "code1234", entry("ana", "😊")).unwrap();
         assert_eq!(partner(&c, "code1234", "ana"), None);
         assert_eq!(partner(&c, "code1234", "ben").unwrap().mood, "😊");
 
-        record(&mut c, "code1234", poke("ben", "😴")).unwrap();
-        record(&mut c, "code1234", poke("ana", "🥰")).unwrap();
+        record(&mut c, "code1234", entry("ben", "😴")).unwrap();
+        record(&mut c, "code1234", entry("ana", "🥰")).unwrap();
         assert_eq!(partner(&c, "code1234", "ben").unwrap().mood, "🥰");
         assert_eq!(partner(&c, "code1234", "ana").unwrap().mood, "😴");
 
-        assert!(record(&mut c, "code1234", poke("eve", "😈")).is_err());
+        assert!(record(&mut c, "code1234", entry("eve", "😈")).is_err());
     }
 
     #[test]
@@ -534,9 +534,9 @@ mod tests {
     }
 
     #[test]
-    fn old_data_files_keep_their_pokes_and_new_ones_round_trip() {
+    fn old_data_files_keep_their_moods_and_new_ones_round_trip() {
         let mut couples = Couples::default();
-        record(&mut couples, "code1234", poke("ana", "😊")).unwrap();
+        record(&mut couples, "code1234", entry("ana", "😊")).unwrap();
         let old = serde_json::to_vec(&couples).unwrap();
         assert_eq!(parse_store(&old).couples, couples);
 

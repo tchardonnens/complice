@@ -5,14 +5,14 @@ import UniformTypeIdentifiers
 /// Compiled into both the app and the widget. Settings live in the App Group so the widget can read them.
 let sharedDefaults = UserDefaults(suiteName: "group.com.tchardonnens.complice")!
 
-struct Poke: Codable, Equatable {
+struct Mood: Codable, Equatable {
     let from: String
     let mood: String
     let note: String
     let at: Date
 }
 
-let moods: [(emoji: String, label: String)] = [
+let moodOptions: [(emoji: String, label: String)] = [
     ("❤️", "Love you"), ("🥰", "Miss you"), ("🤗", "Hug me"), ("😊", "Happy"),
     ("😴", "Tired"), ("😢", "Sad"), ("😤", "Grumpy"), ("🤒", "Sick"),
     ("🍕", "Hungry"), ("💪", "Busy"), ("🎉", "Excited"), ("🫶", "Thinking of you"),
@@ -44,23 +44,23 @@ func uploadJPEG(_ data: Data) -> Data? {
 }
 
 func moodLabel(_ emoji: String) -> String {
-    moods.first { $0.emoji == emoji }?.label ?? ""
+    moodOptions.first { $0.emoji == emoji }?.label ?? ""
 }
 
-enum PokesAPI {
+enum API {
     struct Failure: LocalizedError { let errorDescription: String? }
 
-    static func send(mood: String, note: String) async throws {
-        var req = try request(try url("pokes"))
+    static func sendMood(_ mood: String, note: String) async throws {
+        var req = try request(try url("moods"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["from": name, "mood": mood, "note": note])
         try check(try await URLSession.shared.data(for: req))
     }
 
-    /// The partner's latest poke, nil if they haven't poked yet.
-    static func partner() async throws -> Poke? {
-        try decoder.decode(Poke?.self, from: try await fetch(request(url("pokes", me: true))))
+    /// The partner's latest mood, nil if they haven't shared one yet.
+    static func partnerMood() async throws -> Mood? {
+        try decoder.decode(Mood?.self, from: try await fetch(request(url("moods", me: true))))
     }
 
     static func sendPhoto(jpeg: Data) async throws {

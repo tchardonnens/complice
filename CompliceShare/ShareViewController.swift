@@ -76,7 +76,7 @@ private struct ShareView: View {
         sending = true
         defer { sending = false }
         do {
-            try await PokesAPI.sendPhoto(jpeg: jpeg)
+            try await API.sendPhoto(jpeg: jpeg)
             done()
         } catch {
             status = error.localizedDescription
