@@ -108,7 +108,16 @@ async fn main() {
 
     // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
     if let Ok(bytes) = fs::read(&app.path) {
-        let plain = app.unseal(bytes).await.expect("could not decrypt the data file");
+        let mut tries = 0;
+        let plain = loop {
+            match app.unseal(bytes.clone()).await {
+                Ok(plain) => break plain,
+                // A new pod's network policy takes a few seconds to let it reach OpenBao.
+                Err(_) if tries < 15 => tries += 1,
+                Err(e) => panic!("could not decrypt the data file: {e:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
         *app.store.lock().await = parse_store(&plain);
     }
 
