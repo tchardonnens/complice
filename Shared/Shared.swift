@@ -16,11 +16,12 @@ let moods: [(emoji: String, label: String)] = [
     ("🍕", "Hungry"), ("💪", "Busy"), ("🎉", "Excited"), ("🫶", "Thinking of you"),
 ]
 
-/// A view-once photo waiting to be opened.
-struct PendingPhoto: Codable, Identifiable {
+/// A view-once photo: waiting for me (from my partner) or sent by me, with when it was opened.
+struct PhotoInfo: Codable, Identifiable {
     let id: String
     let from: String
     let at: Date
+    let openedAt: Date?
 }
 
 func moodLabel(_ emoji: String) -> String {
@@ -52,8 +53,13 @@ enum PokesAPI {
     }
 
     /// Photos from the partner not opened yet.
-    static func pendingPhotos() async throws -> [PendingPhoto] {
-        try decoder.decode([PendingPhoto].self, from: try await fetch(request(url("photos", me: true))))
+    static func pendingPhotos() async throws -> [PhotoInfo] {
+        try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos", me: true))))
+    }
+
+    /// Photos I sent, newest first; `openedAt` is set once my partner has viewed one.
+    static func sentPhotos() async throws -> [PhotoInfo] {
+        try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos/sent", me: true))))
     }
 
     /// Fetches the photo; the server deletes it in the same call, so this works once.
@@ -67,6 +73,7 @@ enum PokesAPI {
     private static let decoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .secondsSince1970
+        d.keyDecodingStrategy = .convertFromSnakeCase
         return d
     }()
 

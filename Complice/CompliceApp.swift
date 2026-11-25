@@ -15,7 +15,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var partner: Poke?
-    @State private var photos: [PendingPhoto] = []
+    @State private var photos: [PhotoInfo] = []
+    @State private var sentPhotos: [PhotoInfo] = []
     @State private var note = ""
     @State private var sent: String?
     @State private var error: String?
@@ -26,7 +27,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 24) {
                     partnerCard
-                    PhotosSection(pending: photos) { await refresh() }
+                    PhotosSection(pending: photos, sent: sentPhotos) { await refresh() }
                     TextField("Add a note (optional)", text: $note)
                         .textFieldStyle(.roundedBorder)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96))], spacing: 12) {
@@ -113,7 +114,8 @@ struct ContentView: View {
         do {
             async let poke = PokesAPI.partner()
             async let pending = PokesAPI.pendingPhotos()
-            (partner, photos) = try await (poke, pending)
+            async let sent = PokesAPI.sentPhotos()
+            (partner, photos, sentPhotos) = try await (poke, pending, sent)
             error = nil
             WidgetCenter.shared.reloadAllTimelines()
         } catch {

@@ -30,13 +30,19 @@ struct Poke {
     at: u64,
 }
 
-/// A view-once photo waiting for the partner; its encrypted bytes are in `<photos>/<id>.enc`.
+/// A view-once photo. Until it's opened its encrypted bytes are in `<photos>/<id>.enc`; after,
+/// only this record stays (so the sender sees "Opened"), and the oldest opened ones are pruned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Photo {
     id: String,
     from: String,
     at: u64,
+    #[serde(default)]
+    opened_at: Option<u64>,
 }
+
+/// Opened photo records kept per couple for the sender's Sent/Opened list.
+const KEEP_OPENED: usize = 20;
 
 #[derive(Deserialize)]
 struct NewPoke {
@@ -124,6 +130,7 @@ async fn main() {
     let router = Router::new()
         .route("/pokes", get(partner_poke).post(send_poke))
         .route("/photos", get(pending_photos).post(send_photo))
+        .route("/photos/sent", get(sent_photos))
         .route("/photos/{id}/open", post(open_photo))
         .route("/health", get(|| async { "ok" }))
         // The app sends JPEGs of at most 2048 px, well under this.
@@ -173,7 +180,7 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     let mut store = app.store.lock().await;
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     write_atomic(&app.photo_path(&id), sealed)?;
-    store.photos.entry(code.into()).or_default().push(Photo { id, from, at: now() });
+    store.photos.entry(code.into()).or_default().push(Photo { id, from, at: now(), opened_at: None });
     app.save(&store).await?;
     Ok(StatusCode::CREATED)
 }
@@ -186,7 +193,17 @@ async fn pending_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(M
     Ok(Json(waiting_for(&store, code, me.trim())))
 }
 
-/// Returns the photo once and deletes it: a second open is a 404.
+/// Photos I sent, newest first, with when each was opened (null while it's waiting).
+async fn sent_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let store = app.store.lock().await;
+    let mut sent: Vec<Photo> = store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from == me.trim()).cloned().collect());
+    sent.reverse();
+    Ok(Json(sent))
+}
+
+/// Returns the photo once and deletes its bytes: a second open is a 404.
 async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<impl IntoResponse, Error> {
     let code = couple_code(&headers)?;
     check_name(&me)?;
@@ -194,14 +211,14 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
     let list = store.photos.get_mut(code).ok_or(gone)?;
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
-    let i = list.iter().position(|p| p.id == id && p.from != me.trim()).ok_or(gone)?;
+    let i = list.iter().position(|p| p.id == id && p.from != me.trim() && p.opened_at.is_none()).ok_or(gone)?;
     let path = app.photo_path(&id);
     let sealed = fs::read(&path).map_err(|e| {
         eprintln!("photo read failed: {e}");
         (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
     })?;
     let jpeg = app.unseal(sealed).await?;
-    list.remove(i);
+    mark_opened(list, i, now());
     app.save(&store).await?;
     let _ = fs::remove_file(&path);
     Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg))
@@ -288,7 +305,20 @@ fn partner<'a>(couples: &'a Couples, code: &str, me: &str) -> Option<&'a Poke> {
 }
 
 fn waiting_for(store: &Store, code: &str, me: &str) -> Vec<Photo> {
-    store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from != me).cloned().collect())
+    store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from != me && p.opened_at.is_none()).cloned().collect())
+}
+
+/// Marks photo `i` opened and drops all but the newest KEEP_OPENED opened records.
+fn mark_opened(list: &mut Vec<Photo>, i: usize, at: u64) {
+    list[i].opened_at = Some(at);
+    let opened = list.iter().filter(|p| p.opened_at.is_some()).count();
+    let mut drop = opened.saturating_sub(KEEP_OPENED);
+    // The list is oldest first, so this drops the oldest opened records.
+    list.retain(|p| {
+        let gone = drop > 0 && p.opened_at.is_some();
+        drop -= gone as usize;
+        !gone
+    });
 }
 
 /// OpenBao transit client, authenticated with the pod's Kubernetes ServiceAccount.
@@ -381,9 +411,28 @@ mod tests {
         assert_eq!(parse_store(&old).couples, couples);
 
         let mut store = Store { couples, photos: HashMap::new() };
-        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), at: 0 }]);
+        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), at: 0, opened_at: None }]);
         assert_eq!(parse_store(&serde_json::to_vec(&store).unwrap()), store);
         assert_eq!(waiting_for(&store, "code1234", "ana"), vec![]);
         assert_eq!(waiting_for(&store, "code1234", "ben").len(), 1);
+
+        // Records written before opened_at existed load as unopened.
+        let old_photo = br#"{"couples":{},"photos":{"c":[{"id":"1","from":"ana","at":0}]}}"#;
+        assert_eq!(parse_store(old_photo).photos["c"][0].opened_at, None);
+    }
+
+    #[test]
+    fn opened_photos_leave_the_inbox_and_only_the_newest_records_are_kept() {
+        let photo = |id: usize| Photo { id: id.to_string(), from: "ana".into(), at: 0, opened_at: None };
+        let mut list: Vec<Photo> = (0..KEEP_OPENED + 2).map(photo).collect();
+        for i in 0..KEEP_OPENED + 1 {
+            let at = list.iter().position(|p| p.id == i.to_string()).unwrap();
+            mark_opened(&mut list, at, 5);
+        }
+        assert_eq!(list.len(), KEEP_OPENED + 1); // the oldest opened record was dropped
+        assert_eq!(list[0].id, "1");
+        assert_eq!(list.iter().filter(|p| p.opened_at.is_none()).count(), 1); // the unopened one stays
+        let store = Store { couples: Couples::default(), photos: HashMap::from([("c".into(), list)]) };
+        assert_eq!(waiting_for(&store, "c", "ben").len(), 1);
     }
 }

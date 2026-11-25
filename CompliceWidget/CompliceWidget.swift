@@ -4,6 +4,7 @@ import WidgetKit
 struct Entry: TimelineEntry {
     let date: Date
     let poke: Poke?
+    var newPhotos = 0
 }
 
 struct Provider: TimelineProvider {
@@ -18,8 +19,10 @@ struct Provider: TimelineProvider {
     // shortcut: polls every 15 min (WidgetKit's budget), upgrade to APNs widget pushes for instant pokes.
     func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
         Task {
-            let poke = (try? await PokesAPI.partner()) ?? nil
-            completion(Timeline(entries: [Entry(date: .now, poke: poke)], policy: .after(.now.addingTimeInterval(15 * 60))))
+            async let poke = try? PokesAPI.partner()
+            async let photos = try? PokesAPI.pendingPhotos()
+            let entry = Entry(date: .now, poke: await poke ?? nil, newPhotos: await photos?.count ?? 0)
+            completion(Timeline(entries: [entry], policy: .after(.now.addingTimeInterval(15 * 60))))
         }
     }
 }
@@ -30,9 +33,10 @@ struct PokeView: View {
 
     var body: some View {
         if family == .accessoryCircular {
-            Text(entry.poke?.mood ?? "💌").font(.system(size: 32))
+            Text(entry.newPhotos > 0 ? "📸" : entry.poke?.mood ?? "💌").font(.system(size: 32))
         } else if let poke = entry.poke {
             VStack(spacing: 2) {
+                photoBadge
                 Text(poke.mood).font(.system(size: 48))
                 Text(poke.note.isEmpty ? moodLabel(poke.mood) : poke.note)
                     .font(.headline).lineLimit(2).multilineTextAlignment(.center)
@@ -41,9 +45,19 @@ struct PokeView: View {
             }
         } else {
             VStack {
+                photoBadge
                 Text("💌").font(.system(size: 48))
                 Text("No poke yet").font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+extension PokeView {
+    @ViewBuilder var photoBadge: some View {
+        if entry.newPhotos > 0 {
+            Text(entry.newPhotos == 1 ? "📸 New photo" : "📸 \(entry.newPhotos) new photos")
+                .font(.caption.bold()).foregroundStyle(.pink)
         }
     }
 }
