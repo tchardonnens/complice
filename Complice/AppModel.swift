@@ -39,6 +39,34 @@ final class AppModel {
         }
     }
 
+    /// While the app is in the foreground: refresh now, then again whenever the server says the
+    /// couple changed. Reconnects with backoff; returns when the calling task is cancelled.
+    func stayLive() async {
+        var backoff = 1.0
+        while !Task.isCancelled {
+            if let socket = try? URLSession.shared.webSocketTask(with: API.eventsRequest()) {
+                socket.resume()
+                await refresh() // catch up on anything missed while disconnected
+                do {
+                    while !Task.isCancelled {
+                        // receive() ignores task cancellation; cancelling the socket ends it.
+                        _ = try await withTaskCancellationHandler {
+                            try await socket.receive()
+                        } onCancel: {
+                            socket.cancel(with: .goingAway, reason: nil)
+                        }
+                        backoff = 1
+                        await refresh()
+                    }
+                } catch {
+                    socket.cancel(with: .goingAway, reason: nil)
+                }
+            }
+            try? await Task.sleep(for: .seconds(backoff))
+            backoff = min(backoff * 2, 30)
+        }
+    }
+
     func enableNotifications() async {
         if (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true {
             UIApplication.shared.registerForRemoteNotifications()

@@ -99,6 +99,13 @@ enum API {
         _ = try await fetch(req)
     }
 
+    /// The /events WebSocket: a "changed" frame whenever the couple's moods or photos change.
+    static func eventsRequest() throws -> URLRequest {
+        var comps = URLComponents(url: try url("events", me: true), resolvingAgainstBaseURL: false)!
+        comps.scheme = comps.scheme == "http" ? "ws" : "wss"
+        return try request(comps.url!)
+    }
+
     private static let decoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .secondsSince1970

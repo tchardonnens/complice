@@ -1,11 +1,15 @@
 //! Complice: each person posts their current mood and view-once photos for their partner.
 //! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
 //! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
-//! A new photo triggers an APNs push to the partner; the APNs key is read from OpenBao KV.
+//! A new photo pushes the partner, an opened one pushes the sender; the APNs key is read from OpenBao KV.
+//! While an app is open it holds a WebSocket on /events and refreshes whenever its couple changes.
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Path, Query, State,
+    },
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -20,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Mood {
@@ -109,6 +113,8 @@ struct App {
     /// APNs provider token and when it was made; Apple rejects refreshing it more than every 20 min.
     apns_jwt: Mutex<Option<(String, Instant)>>,
     apns_topic: String,
+    /// Carries the couple code of every change; each /events socket forwards only its own couple's.
+    events: broadcast::Sender<String>,
 }
 
 type Error = (StatusCode, &'static str);
@@ -132,7 +138,7 @@ async fn main() {
         Err(_) => panic!("set BAO_ADDR (or DEV_PLAINTEXT=1 for local development)"),
     };
     let apns_topic = env::var("APNS_TOPIC").unwrap_or_else(|_| "com.tchardonnens.complice".into());
-    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic });
+    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic, events: broadcast::channel(64).0 });
 
     // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
     if let Ok(bytes) = fs::read(&app.path) {
@@ -154,6 +160,7 @@ async fn main() {
         .route("/photos", get(pending_photos).post(send_photo))
         .route("/photos/sent", get(sent_photos))
         .route("/devices", post(register_device))
+        .route("/events", get(events))
         .route("/photos/{id}/open", post(open_photo))
         .route("/health", get(|| async { "ok" }))
         // The app sends JPEGs of at most 2048 px, well under this.
@@ -176,6 +183,7 @@ async fn send_mood(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Jso
     let mut store = app.store.lock().await;
     record(&mut store.couples, code, entry).map_err(|e| (StatusCode::CONFLICT, e))?;
     app.save(&store).await?;
+    app.changed(code);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -205,15 +213,9 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     write_atomic(&app.photo_path(&id), sealed)?;
     store.photos.entry(code.into()).or_default().push(Photo { id, from: from.clone(), at: now(), opened_at: None });
     app.save(&store).await?;
+    app.changed(code);
     let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
-    drop(store);
-    // Pushed in the background so the upload answers right away; a failed push only gets logged.
-    let (app, code) = (app.clone(), code.to_string());
-    tokio::spawn(async move {
-        for device in partners {
-            app.push(&code, &device, &format!("📸 {from} sent you a photo")).await;
-        }
-    });
+    app.notify(code, partners, format!("📸 {from} sent you a photo"));
     Ok(StatusCode::CREATED)
 }
 
@@ -274,13 +276,64 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
         (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
     })?;
     let jpeg = app.unseal(sealed).await?;
+    let sender = list[i].from.clone();
     mark_opened(list, i, now());
     app.save(&store).await?;
     let _ = fs::remove_file(&path);
+    app.changed(code);
+    let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
+    app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me.trim()));
     Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg))
 }
 
+/// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
+/// the app refreshes. Frames carry no content; the app fetches it through the normal endpoints.
+async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
+    let code = couple_code(&headers)?.to_string();
+    check_name(&me)?;
+    let rx = app.events.subscribe();
+    Ok(ws.on_upgrade(move |socket| forward_changes(socket, rx, code)))
+}
+
+async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<String>, code: String) {
+    // Pings keep idle proxies (Tailscale) from dropping the connection and reveal dead clients.
+    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Ok(changed) if changed != code => {}
+                // Lagged: some events were dropped, but one "changed" covers them all.
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if socket.send(Message::Text("changed".into())).await.is_err() { break }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() { break }
+            }
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
 impl App {
+    fn changed(&self, code: &str) {
+        let _ = self.events.send(code.to_string()); // Err only means no app is open right now
+    }
+
+    /// Pushes in the background so the request answers right away; a failed push only gets logged.
+    fn notify(self: &Arc<Self>, code: &str, devices: Vec<Device>, body: String) {
+        let (app, code) = (self.clone(), code.to_string());
+        tokio::spawn(async move {
+            for device in devices {
+                app.push(&code, &device, &body).await;
+            }
+        });
+    }
+
     fn photo_path(&self, id: &str) -> String {
         format!("{}/{id}.enc", self.photos_dir)
     }

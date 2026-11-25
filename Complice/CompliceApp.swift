@@ -39,8 +39,9 @@ struct MainView: View {
                 .badge(model.received.count)
         }
         .environment(model)
+        // Live only while active: leaving the foreground cancels the task, which closes the socket.
         .task(id: scenePhase) {
-            if scenePhase == .active { await model.refresh() }
+            if scenePhase == .active { await model.stayLive() }
         }
         .sheet(isPresented: $model.showSettings, onDismiss: { Task { await model.refresh() } }) {
             SettingsView()
