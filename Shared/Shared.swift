@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Compiled into both the app and the widget. Settings live in the App Group so the widget can read them.
 let sharedDefaults = UserDefaults(suiteName: "group.com.tchardonnens.complice")!
@@ -22,6 +24,23 @@ struct PhotoInfo: Codable, Identifiable {
     let from: String
     let at: Date
     let openedAt: Date?
+}
+
+/// Any image file (HEIC, JPEG, PNG…) as a JPEG of at most 2048 px, upright. ImageIO decodes
+/// straight to the small size, so a 48 MP photo never sits in memory full size (the share
+/// extension's memory limit is tight). nil if the data isn't an image.
+func uploadJPEG(_ data: Data) -> Data? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+              kCGImageSourceCreateThumbnailFromImageAlways: true,
+              kCGImageSourceCreateThumbnailWithTransform: true, // apply EXIF orientation
+              kCGImageSourceThumbnailMaxPixelSize: 2048,
+          ] as CFDictionary)
+    else { return nil }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
+    return CGImageDestinationFinalize(dest) ? out as Data : nil
 }
 
 func moodLabel(_ emoji: String) -> String {

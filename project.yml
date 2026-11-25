@@ -19,6 +19,7 @@ targets:
     sources: [Complice, Shared]
     dependencies:
       - target: CompliceWidget
+      - target: CompliceShare
     entitlements:
       path: Complice/Complice.entitlements
       properties:
@@ -32,8 +33,6 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         UILaunchScreen: {}
         NSCameraUsageDescription: Complice uses the camera to take a view-once photo for your partner.
-        NSPhotoLibraryUsageDescription: Complice shows your Hidden album so you can send a photo from it as a view-once photo.
-        NSFaceIDUsageDescription: Complice asks for Face ID before showing your Hidden album, like Photos does.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true # portrait-only; opts out of iPad multitasking, which App Store validation requires
         ITSAppUsesNonExemptEncryption: false
@@ -60,3 +59,26 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.widget
+  CompliceShare:
+    type: app-extension
+    platform: iOS
+    sources: [CompliceShare, Shared]
+    entitlements:
+      path: CompliceShare/CompliceShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.tchardonnens.complice]
+    info:
+      path: CompliceShare/Info.plist
+      properties:
+        CFBundleDisplayName: Complice
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.share
