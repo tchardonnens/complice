@@ -7,7 +7,7 @@ struct CompliceApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView().tint(.pink)
+            RootView().tint(.ink)
         }
     }
 }

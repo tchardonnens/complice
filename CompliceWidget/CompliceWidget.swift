@@ -57,7 +57,7 @@ extension MoodView {
     @ViewBuilder var photoBadge: some View {
         if entry.newPhotos > 0 {
             Text(entry.newPhotos == 1 ? "📸 New photo" : "📸 \(entry.newPhotos) new photos")
-                .font(.caption.bold()).foregroundStyle(.pink)
+                .font(.caption.bold()).foregroundStyle(.ink)
         }
     }
 }
@@ -67,7 +67,7 @@ struct CompliceWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "CompliceWidget", provider: Provider()) { entry in
             MoodView(entry: entry)
-                .containerBackground(.pink.opacity(0.15), for: .widget)
+                .containerBackground(Color.ink.opacity(0.08), for: .widget)
         }
         .configurationDisplayName("Partner's mood")
         .description("Your partner's latest mood.")

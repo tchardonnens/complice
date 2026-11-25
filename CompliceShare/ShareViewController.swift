@@ -53,6 +53,7 @@ private struct ShareView: View {
                 }
             }
         }
+        .tint(.ink)
         .task { await load() }
     }
 

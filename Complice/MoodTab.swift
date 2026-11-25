@@ -114,9 +114,9 @@ private struct MoodButton: View {
                     .foregroundStyle(.primary)
             }
             .frame(maxWidth: .infinity, minHeight: 80)
-            .background(isCurrent ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill), in: .rect(cornerRadius: 14))
+            .background(isCurrent ? Color.ink.opacity(0.18) : Color(.tertiarySystemFill), in: .rect(cornerRadius: 14))
             .overlay {
-                RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 2).opacity(isCurrent ? 1 : 0)
+                RoundedRectangle(cornerRadius: 14).strokeBorder(Color.ink, lineWidth: 2).opacity(isCurrent ? 1 : 0)
             }
             .animation(AppModel.motion, value: isCurrent)
         }
