@@ -16,6 +16,13 @@ let moods: [(emoji: String, label: String)] = [
     ("🍕", "Hungry"), ("💪", "Busy"), ("🎉", "Excited"), ("🫶", "Thinking of you"),
 ]
 
+/// A view-once photo waiting to be opened.
+struct PendingPhoto: Codable, Identifiable {
+    let id: String
+    let from: String
+    let at: Date
+}
+
 func moodLabel(_ emoji: String) -> String {
     moods.first { $0.emoji == emoji }?.label ?? ""
 }
@@ -24,7 +31,7 @@ enum PokesAPI {
     struct Failure: LocalizedError { let errorDescription: String? }
 
     static func send(mood: String, note: String) async throws {
-        var req = try request(try url())
+        var req = try request(try url("pokes"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(["from": name, "mood": mood, "note": note])
@@ -33,23 +40,53 @@ enum PokesAPI {
 
     /// The partner's latest poke, nil if they haven't poked yet.
     static func partner() async throws -> Poke? {
-        var comps = URLComponents(url: try url(), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "me", value: name)]
-        let (data, resp) = try await URLSession.shared.data(for: try request(comps.url!))
-        try check((data, resp))
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        return try decoder.decode(Poke?.self, from: data)
+        try decoder.decode(Poke?.self, from: try await fetch(request(url("pokes", me: true))))
+    }
+
+    static func sendPhoto(jpeg: Data) async throws {
+        var req = try request(url("photos", from: true))
+        req.httpMethod = "POST"
+        req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        req.httpBody = jpeg
+        _ = try await fetch(req)
+    }
+
+    /// Photos from the partner not opened yet.
+    static func pendingPhotos() async throws -> [PendingPhoto] {
+        try decoder.decode([PendingPhoto].self, from: try await fetch(request(url("photos", me: true))))
+    }
+
+    /// Fetches the photo; the server deletes it in the same call, so this works once.
+    static func openPhoto(_ id: String) async throws -> Data {
+        var req = try request(url("photos/\(id)/open", me: true))
+        req.httpMethod = "POST"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        return try await fetch(req)
+    }
+
+    private static let decoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .secondsSince1970
+        return d
+    }()
+
+    private static func fetch(_ req: URLRequest) async throws -> Data {
+        let result = try await URLSession.shared.data(for: req)
+        try check(result)
+        return result.0
     }
 
     private static var name: String { sharedDefaults.string(forKey: "name") ?? "" }
 
-    private static func url() throws -> URL {
+    private static func url(_ path: String, me: Bool = false, from: Bool = false) throws -> URL {
         let server = (sharedDefaults.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespaces)
         guard let base = URL(string: server), base.scheme != nil, !name.isEmpty else {
             throw Failure(errorDescription: "Set the server and your name first.")
         }
-        return base.appending(path: "pokes")
+        var url = base.appending(path: path)
+        if me { url.append(queryItems: [URLQueryItem(name: "me", value: name)]) }
+        if from { url.append(queryItems: [URLQueryItem(name: "from", value: name)]) }
+        return url
     }
 
     /// The couple code goes in a header so it never lands in URLs or access logs.

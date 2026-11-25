@@ -1,11 +1,13 @@
-//! Complice: each person posts their current mood ("poke"), the partner's phone reads it.
+//! Complice: each person posts their current mood ("poke") and view-once photos for their partner.
 //! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
-//! The data file is encrypted with OpenBao transit; the key never leaves OpenBao.
+//! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
 
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    routing::get,
+    response::IntoResponse,
+    routing::{get, post},
     Json, Router,
 };
 use base64::{prelude::BASE64_STANDARD, Engine};
@@ -28,6 +30,14 @@ struct Poke {
     at: u64,
 }
 
+/// A view-once photo waiting for the partner; its encrypted bytes are in `<photos>/<id>.enc`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Photo {
+    id: String,
+    from: String,
+    at: u64,
+}
+
 #[derive(Deserialize)]
 struct NewPoke {
     from: String,
@@ -41,13 +51,35 @@ struct Me {
     me: String,
 }
 
+#[derive(Deserialize)]
+struct Sender {
+    from: String,
+}
+
 /// couple code -> name -> latest poke sent by that name
 type Couples = HashMap<String, HashMap<String, Poke>>;
 
+/// Everything persisted, encrypted as one blob. Fields are required on purpose: a file in the
+/// older format (a bare `Couples` map) must fail to parse as `Store` rather than load as empty.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Store {
+    couples: Couples,
+    /// couple code -> photos not yet opened
+    photos: HashMap<String, Vec<Photo>>,
+}
+
+fn parse_store(plain: &[u8]) -> Store {
+    serde_json::from_slice(plain).unwrap_or_else(|_| Store {
+        couples: serde_json::from_slice(plain).expect("data file is not valid JSON"),
+        photos: HashMap::new(),
+    })
+}
+
 struct App {
-    /// Held across the encrypt + write so saves land in order.
-    couples: Mutex<Couples>,
+    /// Held across encrypt + write so saves land in order.
+    store: Mutex<Store>,
     path: String,
+    photos_dir: String,
     /// None only with DEV_PLAINTEXT=1, for running locally without OpenBao.
     bao: Option<Bao>,
 }
@@ -59,6 +91,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 async fn main() {
     let addr = env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let path = env::var("DATA").unwrap_or_else(|_| "complice.json".into());
+    let photos_dir = env::var("PHOTOS").unwrap_or_else(|_| "photos".into());
+    fs::create_dir_all(&photos_dir).expect("could not create the photos directory");
     // Fail closed: without OpenBao the server refuses to start unless plaintext is asked for explicitly.
     let bao = match env::var("BAO_ADDR") {
         Ok(addr) => Some(Bao {
@@ -70,23 +104,21 @@ async fn main() {
         Err(_) if env::var("DEV_PLAINTEXT").as_deref() == Ok("1") => None,
         Err(_) => panic!("set BAO_ADDR (or DEV_PLAINTEXT=1 for local development)"),
     };
+    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao });
 
     // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
-    let couples = match fs::read(&path) {
-        Ok(bytes) => {
-            let plain = match &bao {
-                Some(bao) => bao.decrypt(&bytes).await.expect("could not decrypt the data file"),
-                None => bytes,
-            };
-            serde_json::from_slice(&plain).expect("data file is not valid JSON")
-        }
-        Err(_) => Couples::default(),
-    };
-    let app = Arc::new(App { couples: Mutex::new(couples), path, bao });
+    if let Ok(bytes) = fs::read(&app.path) {
+        let plain = app.unseal(bytes).await.expect("could not decrypt the data file");
+        *app.store.lock().await = parse_store(&plain);
+    }
 
     let router = Router::new()
         .route("/pokes", get(partner_poke).post(send_poke))
+        .route("/photos", get(pending_photos).post(send_photo))
+        .route("/photos/{id}/open", post(open_photo))
         .route("/health", get(|| async { "ok" }))
+        // The app sends JPEGs of at most 2048 px, well under this.
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
@@ -100,24 +132,11 @@ async fn send_poke(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Jso
     if p.mood.is_empty() || p.mood.chars().count() > 16 || p.note.chars().count() > 140 {
         return Err((StatusCode::BAD_REQUEST, "mood must be 1-16 characters, note at most 140"));
     }
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let poke = Poke { from: p.from.trim().into(), mood: p.mood, note: p.note, at };
+    let poke = Poke { from: p.from.trim().into(), mood: p.mood, note: p.note, at: now() };
 
-    let mut couples = app.couples.lock().await;
-    record(&mut couples, code, poke).map_err(|e| (StatusCode::CONFLICT, e))?;
-    let plain = serde_json::to_vec(&*couples).unwrap();
-    let bytes = match &app.bao {
-        Some(bao) => bao.encrypt(&plain).await.map_err(|e| {
-            eprintln!("openbao encrypt failed: {e}");
-            (StatusCode::SERVICE_UNAVAILABLE, "could not encrypt")
-        })?,
-        None => plain,
-    };
-    let tmp = format!("{}.tmp", app.path);
-    fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &app.path)).map_err(|e| {
-        eprintln!("save failed: {e}");
-        (StatusCode::INTERNAL_SERVER_ERROR, "could not save")
-    })?;
+    let mut store = app.store.lock().await;
+    record(&mut store.couples, code, poke).map_err(|e| (StatusCode::CONFLICT, e))?;
+    app.save(&store).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -125,7 +144,100 @@ async fn send_poke(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Jso
 async fn partner_poke(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Option<Poke>>, Error> {
     let code = couple_code(&headers)?;
     check_name(&me)?;
-    Ok(Json(partner(&*app.couples.lock().await, code, me.trim()).cloned()))
+    Ok(Json(partner(&app.store.lock().await.couples, code, me.trim()).cloned()))
+}
+
+/// Body: the JPEG bytes.
+async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from }): Query<Sender>, body: Bytes) -> Result<StatusCode, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&from)?;
+    let from = from.trim().to_string();
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty photo"));
+    }
+    if is_full(&app.store.lock().await.couples, code, &from) {
+        return Err((StatusCode::CONFLICT, FULL));
+    }
+    // Encrypting a photo takes a while; do it before taking the lock.
+    let sealed = app.seal(body.to_vec()).await?;
+
+    let mut store = app.store.lock().await;
+    let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    write_atomic(&app.photo_path(&id), sealed)?;
+    store.photos.entry(code.into()).or_default().push(Photo { id, from, at: now() });
+    app.save(&store).await?;
+    Ok(StatusCode::CREATED)
+}
+
+/// Photos the partner sent that I haven't opened yet, oldest first.
+async fn pending_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let store = app.store.lock().await;
+    Ok(Json(waiting_for(&store, code, me.trim())))
+}
+
+/// Returns the photo once and deletes it: a second open is a 404.
+async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<impl IntoResponse, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let mut store = app.store.lock().await;
+    let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
+    let list = store.photos.get_mut(code).ok_or(gone)?;
+    // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
+    let i = list.iter().position(|p| p.id == id && p.from != me.trim()).ok_or(gone)?;
+    let path = app.photo_path(&id);
+    let sealed = fs::read(&path).map_err(|e| {
+        eprintln!("photo read failed: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
+    })?;
+    let jpeg = app.unseal(sealed).await?;
+    list.remove(i);
+    app.save(&store).await?;
+    let _ = fs::remove_file(&path);
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg))
+}
+
+impl App {
+    fn photo_path(&self, id: &str) -> String {
+        format!("{}/{id}.enc", self.photos_dir)
+    }
+
+    async fn seal(&self, plain: Vec<u8>) -> Result<Vec<u8>, Error> {
+        match &self.bao {
+            Some(bao) => bao.encrypt(&plain).await.map_err(|e| {
+                eprintln!("openbao encrypt failed: {e}");
+                (StatusCode::SERVICE_UNAVAILABLE, "could not encrypt")
+            }),
+            None => Ok(plain),
+        }
+    }
+
+    async fn unseal(&self, sealed: Vec<u8>) -> Result<Vec<u8>, Error> {
+        match &self.bao {
+            Some(bao) => bao.decrypt(&sealed).await.map_err(|e| {
+                eprintln!("openbao decrypt failed: {e}");
+                (StatusCode::SERVICE_UNAVAILABLE, "could not decrypt")
+            }),
+            None => Ok(sealed),
+        }
+    }
+
+    async fn save(&self, store: &Store) -> Result<(), Error> {
+        write_atomic(&self.path, self.seal(serde_json::to_vec(store).unwrap()).await?)
+    }
+}
+
+fn write_atomic(path: &str, bytes: Vec<u8>) -> Result<(), Error> {
+    let tmp = format!("{path}.tmp");
+    fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+        eprintln!("save failed: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not save")
+    })
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
 fn couple_code(headers: &HeaderMap) -> Result<&str, Error> {
@@ -148,17 +260,26 @@ fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+const FULL: &str = "this couple code already has two people";
+
+fn is_full(couples: &Couples, code: &str, name: &str) -> bool {
+    couples.get(code).is_some_and(|m| m.len() >= 2 && !m.contains_key(name))
+}
+
 fn record(couples: &mut Couples, code: &str, poke: Poke) -> Result<(), &'static str> {
-    let members = couples.entry(code.to_string()).or_default();
-    if members.len() >= 2 && !members.contains_key(&poke.from) {
-        return Err("this couple code already has two people");
+    if is_full(couples, code, &poke.from) {
+        return Err(FULL);
     }
-    members.insert(poke.from.clone(), poke);
+    couples.entry(code.to_string()).or_default().insert(poke.from.clone(), poke);
     Ok(())
 }
 
 fn partner<'a>(couples: &'a Couples, code: &str, me: &str) -> Option<&'a Poke> {
     couples.get(code)?.iter().find(|(name, _)| *name != me).map(|(_, p)| p)
+}
+
+fn waiting_for(store: &Store, code: &str, me: &str) -> Vec<Photo> {
+    store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from != me).cloned().collect())
 }
 
 /// OpenBao transit client, authenticated with the pod's Kubernetes ServiceAccount.
@@ -241,5 +362,19 @@ mod tests {
         assert!(couple_code(&h).is_err());
         h.insert(header::AUTHORIZATION, "Bearer abcdefgh-12345678".parse().unwrap());
         assert_eq!(couple_code(&h).unwrap(), "abcdefgh-12345678");
+    }
+
+    #[test]
+    fn old_data_files_keep_their_pokes_and_new_ones_round_trip() {
+        let mut couples = Couples::default();
+        record(&mut couples, "code1234", poke("ana", "😊")).unwrap();
+        let old = serde_json::to_vec(&couples).unwrap();
+        assert_eq!(parse_store(&old).couples, couples);
+
+        let mut store = Store { couples, photos: HashMap::new() };
+        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), at: 0 }]);
+        assert_eq!(parse_store(&serde_json::to_vec(&store).unwrap()), store);
+        assert_eq!(waiting_for(&store, "code1234", "ana"), vec![]);
+        assert_eq!(waiting_for(&store, "code1234", "ben").len(), 1);
     }
 }

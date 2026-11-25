@@ -22,6 +22,12 @@
 	<string>1</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>Complice uses the camera to take a view-once photo for your partner.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Complice asks for Face ID before showing your Hidden album, like Photos does.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Complice shows your Hidden album so you can send a photo from it as a view-once photo.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

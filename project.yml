@@ -28,6 +28,9 @@ targets:
       properties:
         CFBundleDisplayName: Complice
         UILaunchScreen: {}
+        NSCameraUsageDescription: Complice uses the camera to take a view-once photo for your partner.
+        NSPhotoLibraryUsageDescription: Complice shows your Hidden album so you can send a photo from it as a view-once photo.
+        NSFaceIDUsageDescription: Complice asks for Face ID before showing your Hidden album, like Photos does.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
     settings:
