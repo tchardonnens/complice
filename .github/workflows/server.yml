@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: vps
     defaults:
       run:
         working-directory: server
@@ -31,7 +31,7 @@ jobs:
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: vps
     concurrency:
       group: deploy
       cancel-in-progress: false
