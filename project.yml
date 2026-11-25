@@ -30,9 +30,6 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true   # plain http to a server on the LAN (e.g. http://mymac.local:8080)
-        NSLocalNetworkUsageDescription: Complice connects to your server on the local network.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
@@ -50,8 +47,6 @@ targets:
         CFBundleDisplayName: Complice
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.widget

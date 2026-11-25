@@ -20,7 +20,7 @@ with its Kubernetes ServiceAccount (role `complice`), and refuses to start if it
 ## Deploy
 
 Push to `main`: CI tests, publishes `ghcr.io/tchardonnens/complice-server:sha-<commit>`, and pins it in
-`k8s-cluster/apps/complice.yaml`; Flux rolls it out to https://complice.thomascdnns.com.
+`k8s-cluster/apps/complice.yaml`; Flux rolls it out to https://complice.taild63b70.ts.net (tailnet-only: both phones need Tailscale on).
 OpenBao setup (transit key, policy, role) is in `k8s-cluster/openbao/README-bootstrap.md`.
 
 ## iPhone app

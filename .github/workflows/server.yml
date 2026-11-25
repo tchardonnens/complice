@@ -27,7 +27,7 @@ jobs:
       - run: cargo test --locked
 
   # Push to main: publish the image to ghcr and pin it in k8s-cluster (apps/complice.yaml);
-  # Flux rolls it out within a couple of minutes.
+  # Flux rolls it out within a couple of minutes (tailnet-only, so CI can't probe it).
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: test
@@ -97,12 +97,3 @@ jobs:
           done
           echo "Deploying $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Wait for the rollout
-        if: steps.tip.outputs.skip != 'true'
-        run: |
-          for i in $(seq 40); do
-            curl -fsS https://complice.thomascdnns.com/health && exit 0
-            sleep 15
-          done
-          echo "::error::complice.thomascdnns.com/health not answering after 10 minutes; check 'flux get kustomizations apps'"
-          exit 1

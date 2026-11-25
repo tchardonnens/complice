@@ -9,7 +9,7 @@ struct CompliceApp: App {
 }
 
 struct ContentView: View {
-    @AppStorage("server", store: sharedDefaults) private var server = "https://complice.thomascdnns.com"
+    @AppStorage("server", store: sharedDefaults) private var server = "https://complice.taild63b70.ts.net"
     @AppStorage("code", store: sharedDefaults) private var code = ""
     @AppStorage("name", store: sharedDefaults) private var name = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -80,7 +80,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://complice.thomascdnns.com", text: $server)
+                    TextField("https://complice.taild63b70.ts.net", text: $server)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 } header: { Text("Server") }
                 Section {
