@@ -27,6 +27,8 @@ targets:
       path: Complice/Info.plist
       properties:
         CFBundleDisplayName: Complice
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION) # tools/testflight.sh sets it per upload
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         UILaunchScreen: {}
         NSCameraUsageDescription: Complice uses the camera to take a view-once photo for your partner.
         NSPhotoLibraryUsageDescription: Complice shows your Hidden album so you can send a photo from it as a view-once photo.
@@ -50,6 +52,8 @@ targets:
       path: CompliceWidget/Info.plist
       properties:
         CFBundleDisplayName: Complice
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION) # tools/testflight.sh sets it per upload
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
