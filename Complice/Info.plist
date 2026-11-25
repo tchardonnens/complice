@@ -30,6 +30,8 @@
 	<string>Complice shows your Hidden album so you can send a photo from it as a view-once photo.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

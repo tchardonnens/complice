@@ -32,6 +32,7 @@ targets:
         NSPhotoLibraryUsageDescription: Complice shows your Hidden album so you can send a photo from it as a view-once photo.
         NSFaceIDUsageDescription: Complice asks for Face ID before showing your Hidden album, like Photos does.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiresFullScreen: true # portrait-only; opts out of iPad multitasking, which App Store validation requires
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
