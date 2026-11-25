@@ -37,13 +37,52 @@ struct Mood {
 
 /// A view-once photo. Until it's opened its encrypted bytes are in `<photos>/<id>.enc`; after,
 /// only this record stays (so the sender sees "Opened"), and the oldest opened ones are pruned.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A Play Mood photo (`play`) keeps its bytes and can be reopened until Play Mood ends.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Photo {
     id: String,
     from: String,
     at: u64,
     #[serde(default)]
     opened_at: Option<u64>,
+    #[serde(default)]
+    play: bool,
+    #[serde(default)]
+    save: Save,
+}
+
+/// The receiver's request to keep a Play Mood photo, answered by the sender.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Save {
+    #[default]
+    None,
+    Requested,
+    Approved,
+    Denied,
+}
+
+/// Play Mood for a couple: it starts only when both want it, and either can end it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Play {
+    #[default]
+    Off,
+    Requested { by: String },
+    On { since: u64 },
+}
+
+#[derive(Debug, PartialEq)]
+enum PlayChange {
+    Invited,
+    Started,
+    Unchanged,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    me: String,
+    allow: bool,
 }
 
 /// Opened photo records kept per couple for the sender's Sent/Opened list.
@@ -94,6 +133,9 @@ struct Store {
     /// couple code -> name -> push device. Defaulted: files from before push notifications lack it.
     #[serde(default)]
     devices: HashMap<String, HashMap<String, Device>>,
+    /// couple code -> Play Mood; absent means off.
+    #[serde(default)]
+    play: HashMap<String, Play>,
 }
 
 fn parse_store(plain: &[u8]) -> Store {
@@ -161,6 +203,12 @@ async fn main() {
         .route("/photos/sent", get(sent_photos))
         .route("/devices", post(register_device))
         .route("/events", get(events))
+        .route("/play", get(get_play))
+        .route("/play/start", post(start_play))
+        .route("/play/stop", post(stop_play))
+        .route("/photos/thread", get(photo_thread))
+        .route("/photos/{id}/save-request", post(request_save))
+        .route("/photos/{id}/save-answer", post(answer_save))
         .route("/photos/{id}/open", post(open_photo))
         .route("/health", get(|| async { "ok" }))
         // The app sends JPEGs of at most 2048 px, well under this.
@@ -211,7 +259,8 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     let mut store = app.store.lock().await;
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     write_atomic(&app.photo_path(&id), sealed)?;
-    store.photos.entry(code.into()).or_default().push(Photo { id, from: from.clone(), at: now(), opened_at: None });
+    let play = matches!(store.play.get(code), Some(Play::On { .. }));
+    store.photos.entry(code.into()).or_default().push(Photo { id, from: from.clone(), at: now(), play, ..Photo::default() });
     app.save(&store).await?;
     app.changed(code);
     let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
@@ -266,10 +315,11 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     let code = couple_code(&headers)?;
     check_name(&me)?;
     let mut store = app.store.lock().await;
+    let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
     let list = store.photos.get_mut(code).ok_or(gone)?;
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
-    let i = list.iter().position(|p| p.id == id && p.from != me.trim() && p.opened_at.is_none()).ok_or(gone)?;
+    let i = list.iter().position(|p| p.id == id && can_open(p, me.trim(), play_on)).ok_or(gone)?;
     let path = app.photo_path(&id);
     let sealed = fs::read(&path).map_err(|e| {
         eprintln!("photo read failed: {e}");
@@ -277,13 +327,120 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     })?;
     let jpeg = app.unseal(sealed).await?;
     let sender = list[i].from.clone();
-    mark_opened(list, i, now());
+    let replayable = list[i].play && play_on;
+    if list[i].opened_at.is_none() {
+        mark_opened(list, i, now());
+        app.save(&store).await?;
+        app.changed(code);
+        let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
+        app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me.trim()));
+    }
+    if !replayable {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg))
+}
+
+/// Every photo of the couple, both directions, oldest first: the app shows them as a conversation.
+async fn photo_thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    Ok(Json(app.store.lock().await.photos.get(code).cloned().unwrap_or_default()))
+}
+
+async fn get_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    Ok(Json(app.store.lock().await.play.get(code).cloned().unwrap_or_default()))
+}
+
+/// "I want Play Mood": invites the partner, or starts it if the partner already invited me.
+async fn start_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let me = me.trim().to_string();
+    let mut store = app.store.lock().await;
+    if is_full(&store.couples, code, &me) {
+        return Err((StatusCode::CONFLICT, FULL));
+    }
+    let play = store.play.entry(code.into()).or_default();
+    let change = want_play(play, &me, now());
+    let state = play.clone();
+    let body = match change {
+        PlayChange::Invited => format!("🎲 {me} invites you to Play Mood"),
+        PlayChange::Started => format!("🎲 {me} joined. Play Mood is on!"),
+        PlayChange::Unchanged => return Ok(Json(state)),
+    };
     app.save(&store).await?;
-    let _ = fs::remove_file(&path);
+    app.changed(code);
+    app.notify(code, others(&store, code, &me), body);
+    Ok(Json(state))
+}
+
+/// Ends Play Mood, or cancels or declines an invitation. Either partner can, alone.
+async fn stop_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let me = me.trim().to_string();
+    let mut store = app.store.lock().await;
+    let Some(mut play) = store.play.remove(code) else { return Ok(Json(Play::Off)) };
+    let body = match &play {
+        Play::Off => None,
+        Play::On { .. } => Some(format!("🎲 {me} ended Play Mood")),
+        Play::Requested { by } if *by != me => Some(format!("{me} declined Play Mood")),
+        Play::Requested { .. } => None, // cancelling my own invitation
+    };
+    let gone = end_play(&mut play, store.photos.get_mut(code).map(Vec::as_mut_slice).unwrap_or_default());
+    app.save(&store).await?;
+    for id in gone {
+        let _ = fs::remove_file(app.photo_path(&id));
+    }
+    app.changed(code);
+    if let Some(body) = body {
+        app.notify(code, others(&store, code, &me), body);
+    }
+    Ok(Json(Play::Off))
+}
+
+/// The receiver asks the sender to keep a Play Mood photo.
+async fn request_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<StatusCode, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let me = me.trim().to_string();
+    let mut store = app.store.lock().await;
+    let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
+    let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from != me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
+    if !(play_on && photo.play) {
+        return Err((StatusCode::CONFLICT, "only Play Mood photos can be saved, while Play Mood is on"));
+    }
+    if photo.save != Save::None {
+        return Ok(StatusCode::NO_CONTENT); // already asked or answered
+    }
+    photo.save = Save::Requested;
+    let sender = photo.from.clone();
+    app.save(&store).await?;
     app.changed(code);
     let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
-    app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me.trim()));
-    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg))
+    app.notify(code, sender_device.into_iter().collect(), format!("💾 {me} asks to save your photo"));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The sender allows or declines a save request.
+async fn answer_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Answer { me, allow }): Query<Answer>) -> Result<StatusCode, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&me)?;
+    let me = me.trim().to_string();
+    let mut store = app.store.lock().await;
+    let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from == me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
+    if photo.save != Save::Requested {
+        return Err((StatusCode::CONFLICT, "there's no save request to answer"));
+    }
+    photo.save = if allow { Save::Approved } else { Save::Denied };
+    app.save(&store).await?;
+    app.changed(code);
+    let body = if allow { format!("💾 {me} lets you save the photo") } else { format!("{me} would rather you didn't save the photo") };
+    app.notify(code, others(&store, code, &me), body);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
@@ -473,16 +630,61 @@ fn waiting_for(store: &Store, code: &str, me: &str) -> Vec<Photo> {
 }
 
 /// Marks photo `i` opened and drops all but the newest KEEP_OPENED opened records.
+/// Marks photo `i` opened and drops all but the newest KEEP_OPENED opened records. Play Mood
+/// photos still have their bytes, so they're never pruned while it's on.
 fn mark_opened(list: &mut Vec<Photo>, i: usize, at: u64) {
     list[i].opened_at = Some(at);
-    let opened = list.iter().filter(|p| p.opened_at.is_some()).count();
-    let mut drop = opened.saturating_sub(KEEP_OPENED);
+    let prunable = |p: &Photo| p.opened_at.is_some() && !p.play;
+    let mut drop = list.iter().filter(|p| prunable(p)).count().saturating_sub(KEEP_OPENED);
     // The list is oldest first, so this drops the oldest opened records.
     list.retain(|p| {
-        let gone = drop > 0 && p.opened_at.is_some();
+        let gone = drop > 0 && prunable(p);
         drop -= gone as usize;
         !gone
     });
+}
+
+/// Unopened photos open once; a Play Mood photo reopens as long as Play Mood is on. Never your own.
+fn can_open(p: &Photo, me: &str, play_on: bool) -> bool {
+    p.from != me && (p.opened_at.is_none() || (p.play && play_on))
+}
+
+/// Play Mood needs both: the first call invites, the partner's call starts it.
+fn want_play(play: &mut Play, me: &str, at: u64) -> PlayChange {
+    match play {
+        Play::Off => {
+            *play = Play::Requested { by: me.into() };
+            PlayChange::Invited
+        }
+        Play::Requested { by } if by != me => {
+            *play = Play::On { since: at };
+            PlayChange::Started
+        }
+        _ => PlayChange::Unchanged,
+    }
+}
+
+/// Turns Play Mood off. Its photos become ordinary: unopened ones still open once, opened ones are
+/// gone. Returns the ids whose bytes must be deleted.
+fn end_play(play: &mut Play, photos: &mut [Photo]) -> Vec<String> {
+    let was_on = matches!(play, Play::On { .. });
+    *play = Play::Off;
+    if !was_on {
+        return vec![];
+    }
+    let mut gone = vec![];
+    for p in photos.iter_mut().filter(|p| p.play) {
+        p.play = false;
+        if p.opened_at.is_some() {
+            gone.push(p.id.clone());
+        }
+    }
+    gone
+}
+
+/// Push devices of everyone in the couple except `me`.
+fn others(store: &Store, code: &str, me: &str) -> Vec<Device> {
+    store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| *n != me).map(|(_, d)| d.clone()).collect())
 }
 
 /// OpenBao transit client, authenticated with the pod's Kubernetes ServiceAccount.
@@ -594,7 +796,7 @@ mod tests {
         assert_eq!(parse_store(&old).couples, couples);
 
         let mut store = Store { couples, ..Store::default() };
-        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), at: 0, opened_at: None }]);
+        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), ..Photo::default() }]);
         assert_eq!(parse_store(&serde_json::to_vec(&store).unwrap()), store);
         assert_eq!(waiting_for(&store, "code1234", "ana"), vec![]);
         assert_eq!(waiting_for(&store, "code1234", "ben").len(), 1);
@@ -610,7 +812,7 @@ mod tests {
 
     #[test]
     fn opened_photos_leave_the_inbox_and_only_the_newest_records_are_kept() {
-        let photo = |id: usize| Photo { id: id.to_string(), from: "ana".into(), at: 0, opened_at: None };
+        let photo = |id: usize| Photo { id: id.to_string(), from: "ana".into(), ..Photo::default() };
         let mut list: Vec<Photo> = (0..KEEP_OPENED + 2).map(photo).collect();
         for i in 0..KEEP_OPENED + 1 {
             let at = list.iter().position(|p| p.id == i.to_string()).unwrap();
@@ -621,5 +823,47 @@ mod tests {
         assert_eq!(list.iter().filter(|p| p.opened_at.is_none()).count(), 1); // the unopened one stays
         let store = Store { photos: HashMap::from([("c".into(), list)]), ..Store::default() };
         assert_eq!(waiting_for(&store, "c", "ben").len(), 1);
+    }
+
+    #[test]
+    fn play_mood_starts_only_when_both_want_it() {
+        let mut play = Play::Off;
+        assert_eq!(want_play(&mut play, "ana", 1), PlayChange::Invited);
+        assert_eq!(want_play(&mut play, "ana", 2), PlayChange::Unchanged); // asking twice isn't consent
+        assert_eq!(play, Play::Requested { by: "ana".into() });
+        assert_eq!(want_play(&mut play, "ben", 3), PlayChange::Started);
+        assert_eq!(play, Play::On { since: 3 });
+    }
+
+    #[test]
+    fn play_photos_reopen_until_play_mood_ends_then_opened_ones_are_gone() {
+        let p = |id: &str, play: bool, opened: Option<u64>| Photo { id: id.into(), from: "ana".into(), play, opened_at: opened, ..Photo::default() };
+        let mut photos = vec![p("opened-play", true, Some(1)), p("unopened-play", true, None), p("opened-normal", false, Some(1))];
+        assert!(can_open(&photos[0], "ben", true));
+        assert!(!can_open(&photos[0], "ana", true)); // never your own
+        assert!(!can_open(&photos[2], "ben", true)); // ordinary photos open once
+        assert!(!can_open(&photos[0], "ben", false));
+
+        let mut play = Play::On { since: 0 };
+        assert_eq!(end_play(&mut play, &mut photos), vec!["opened-play".to_string()]);
+        assert_eq!(play, Play::Off);
+        assert!(!can_open(&photos[0], "ben", false));
+        assert!(can_open(&photos[1], "ben", false)); // unopened still opens once
+
+        let mut invited = Play::Requested { by: "ana".into() };
+        assert!(end_play(&mut invited, &mut photos).is_empty()); // declining deletes nothing
+    }
+
+    #[test]
+    fn opened_play_photos_are_not_pruned() {
+        let mut list: Vec<Photo> = (0..KEEP_OPENED + 3)
+            .map(|i| Photo { id: i.to_string(), from: "ana".into(), play: i == 0, ..Photo::default() })
+            .collect();
+        for i in 0..KEEP_OPENED + 2 {
+            let at = list.iter().position(|p| p.id == i.to_string()).unwrap();
+            mark_opened(&mut list, at, 1);
+        }
+        assert!(list.iter().any(|p| p.id == "0")); // the play photo's record (and file) survive
+        assert_eq!(list.iter().filter(|p| p.opened_at.is_some() && !p.play).count(), KEEP_OPENED);
     }
 }

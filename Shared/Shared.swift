@@ -18,12 +18,22 @@ let moodOptions: [(emoji: String, label: String)] = [
     ("🍕", "Hungry"), ("💪", "Busy"), ("🎉", "Excited"), ("🫶", "Thinking of you"),
 ]
 
-/// A view-once photo: waiting for me (from my partner) or sent by me, with when it was opened.
-struct PhotoInfo: Codable, Identifiable {
+/// A photo in the couple's conversation. `play`: sent in Play Mood, so it reopens while that's on.
+/// `save`: none / requested / approved / denied, the receiver's request to keep it.
+struct PhotoInfo: Codable, Identifiable, Equatable {
     let id: String
     let from: String
     let at: Date
     let openedAt: Date?
+    var play: Bool? = nil
+    var save: String? = nil
+}
+
+/// Play Mood for the couple: "off", "requested" (by someone), or "on" (since).
+struct PlayState: Codable, Equatable {
+    var state = "off"
+    var by: String?
+    var since: Date?
 }
 
 /// Any image file (HEIC, JPEG, PNG…) as a JPEG of at most 2048 px, upright. ImageIO decodes
@@ -104,6 +114,35 @@ enum API {
         var comps = URLComponents(url: try url("events", me: true), resolvingAgainstBaseURL: false)!
         comps.scheme = comps.scheme == "http" ? "ws" : "wss"
         return try request(comps.url!)
+    }
+
+    /// Both directions, oldest first.
+    static func thread() async throws -> [PhotoInfo] {
+        try decoder.decode([PhotoInfo].self, from: try await call("photos/thread"))
+    }
+
+    static func play() async throws -> PlayState {
+        try decoder.decode(PlayState.self, from: try await call("play"))
+    }
+
+    /// Invites the partner, or starts Play Mood if they already invited me.
+    static func startPlay() async throws { _ = try await call("play/start", method: "POST") }
+
+    /// Ends Play Mood, or cancels or declines an invitation.
+    static func stopPlay() async throws { _ = try await call("play/stop", method: "POST") }
+
+    static func requestSave(_ id: String) async throws { _ = try await call("photos/\(id)/save-request", method: "POST") }
+
+    static func answerSave(_ id: String, allow: Bool) async throws {
+        _ = try await call("photos/\(id)/save-answer", method: "POST", extra: [URLQueryItem(name: "allow", value: String(allow))])
+    }
+
+    private static func call(_ path: String, method: String = "GET", extra: [URLQueryItem] = []) async throws -> Data {
+        var url = try url(path, me: true)
+        url.append(queryItems: extra)
+        var req = try request(url)
+        req.httpMethod = method
+        return try await fetch(req)
     }
 
     private static let decoder = {

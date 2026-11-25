@@ -36,7 +36,7 @@ struct MainView: View {
                 .tabItem { Label("Mood", systemImage: "heart") }
             PhotosTab()
                 .tabItem { Label("Photos", systemImage: "photo.on.rectangle.angled") }
-                .badge(model.received.count)
+                .badge(model.unopened)
         }
         .environment(model)
         // Live only while active: leaving the foreground cancels the task, which closes the socket.

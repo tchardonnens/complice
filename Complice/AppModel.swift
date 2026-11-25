@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UserNotifications
 import WidgetKit
@@ -7,25 +8,47 @@ import WidgetKit
 @MainActor @Observable
 final class AppModel {
     var partner: Mood?
-    var received: [PhotoInfo] = []
-    var sent: [PhotoInfo] = []
+    /// Every photo between the two of you, oldest first.
+    var thread: [PhotoInfo] = []
+    var play = PlayState()
     var connectionProblem: String?
     var alert: String?
     var showSettings = false
-    var sendingPhoto = false
+    /// Photos on their way up, shown as "Sending…" bubbles at the end of the conversation.
+    var uploads: [Upload] = []
+    var sendingPhoto: Bool { !uploads.isEmpty }
+    /// Optimistic changes awaiting the server; refreshes don't overwrite thread/play meanwhile.
+    private var inFlight = 0
     /// iOS hasn't asked about notifications yet: the Photos tab offers to turn them on, in context
     /// rather than at launch.
     var canAskForNotifications = false
     /// Bumped after each successful send, to trigger haptics.
     var sentCount = 0
 
+    struct Upload: Identifiable {
+        let id = UUID()
+        let thumbnail: UIImage?
+    }
+
+    /// Snappy springs, or a short crossfade when Reduce Motion is on.
+    static var motion: Animation {
+        UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.2) : .snappy
+    }
+
     func refresh() async {
         do {
             async let mood = API.partnerMood()
-            async let pending = API.pendingPhotos()
-            async let mine = API.sentPhotos()
-            (partner, received, sent) = try await (mood, pending, mine)
-            connectionProblem = nil
+            async let photos = API.thread()
+            async let playState = API.play()
+            let (newPartner, newThread, newPlay) = try await (mood, photos, playState)
+            withAnimation(Self.motion) {
+                partner = newPartner
+                if inFlight == 0 {
+                    thread = newThread
+                    play = newPlay
+                }
+                connectionProblem = nil
+            }
             WidgetCenter.shared.reloadAllTimelines()
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
             canAskForNotifications = status == .notDetermined
@@ -67,6 +90,79 @@ final class AppModel {
         }
     }
 
+    var me: String { sharedDefaults.string(forKey: "name") ?? "" }
+    var partnerName: String { partner?.from ?? thread.first { $0.from != me }?.from ?? "your partner" }
+    var playOn: Bool { play.state == "on" }
+    /// Photos from the partner not opened yet: the tab badge.
+    var unopened: Int { thread.filter { $0.from != me && $0.openedAt == nil }.count }
+
+    /// Shows `change` at once, then runs `action` on the server; if that fails, the change is
+    /// rolled back and an alert explains why. A refresh afterwards settles on the server's state.
+    func optimistic(_ change: () -> Void, _ action: () async throws -> Void) async {
+        let before = (thread, play)
+        withAnimation(Self.motion, change)
+        inFlight += 1
+        do {
+            try await action()
+            inFlight -= 1
+        } catch {
+            inFlight -= 1
+            withAnimation(Self.motion) { (thread, play) = before }
+            alert = describe(error)
+        }
+        await refresh()
+    }
+
+    /// Invites the partner, or joins their invitation (then Play Mood is on).
+    func startPlay() async {
+        await optimistic({
+            if play.state == "requested" && play.by != me {
+                play = PlayState(state: "on", since: .now)
+            } else if play.state == "off" {
+                play = PlayState(state: "requested", by: me)
+            }
+        }, API.startPlay)
+    }
+
+    /// Ends Play Mood (or cancels / declines an invitation): its photos stop replaying.
+    func stopPlay() async {
+        await optimistic({
+            play = PlayState()
+            for i in thread.indices { thread[i].play = false }
+        }, API.stopPlay)
+    }
+
+    func requestSave(_ photo: PhotoInfo) async {
+        await optimistic({ setSave(photo, "requested") }) { try await API.requestSave(photo.id) }
+    }
+
+    func answerSave(_ photo: PhotoInfo, allow: Bool) async {
+        await optimistic({ setSave(photo, allow ? "approved" : "denied") }) { try await API.answerSave(photo.id, allow: allow) }
+    }
+
+    private func setSave(_ photo: PhotoInfo, _ save: String) {
+        if let i = thread.firstIndex(where: { $0.id == photo.id }) { thread[i].save = save }
+    }
+
+    /// Fetches the photo again (only a Play Mood photo the sender allowed reaches this) and adds it
+    /// to the library. Add-only access: Complice can't read the library.
+    func saveToPhotos(_ photo: PhotoInfo) async {
+        do {
+            let data = try await API.openPhoto(photo.id)
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                alert = "Allow Complice to add photos in Settings › Complice › Photos."
+                return
+            }
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+            }
+            sentCount += 1
+        } catch {
+            alert = describe(error)
+        }
+    }
+
     func enableNotifications() async {
         if (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true {
             UIApplication.shared.registerForRemoteNotifications()
@@ -74,30 +170,38 @@ final class AppModel {
         canAskForNotifications = false
     }
 
+    /// Highlights the mood and plays the haptic at once; puts the previous mood back if sending fails.
     func sendMood(_ emoji: String, note: String) async -> Bool {
+        let previous = sharedDefaults.string(forKey: "myMood")
+        withAnimation(Self.motion) { sharedDefaults.set(emoji, forKey: "myMood") }
+        sentCount += 1
         do {
             try await API.sendMood(emoji, note: note)
-            sharedDefaults.set(emoji, forKey: "myMood")
             sharedDefaults.set(Date.now, forKey: "myMoodAt")
-            sentCount += 1
             return true
         } catch {
+            withAnimation(Self.motion) { sharedDefaults.set(previous, forKey: "myMood") }
             alert = describe(error)
             return false
         }
     }
 
+    /// A "Sending…" bubble with a thumbnail appears at once and gives way to the real photo.
     func sendPhoto(_ data: Data) async {
-        sendingPhoto = true
-        defer { sendingPhoto = false }
+        guard let jpeg = uploadJPEG(data) else {
+            alert = "That file isn't a photo Complice can read."
+            return
+        }
+        let upload = Upload(thumbnail: UIImage(data: jpeg)?.preparingThumbnail(of: CGSize(width: 160, height: 160)))
+        withAnimation(Self.motion) { uploads.append(upload) }
         do {
-            guard let jpeg = uploadJPEG(data) else { throw API.Failure(errorDescription: "That file isn't a photo Complice can read.") }
             try await API.sendPhoto(jpeg: jpeg)
             sentCount += 1
+            await refresh()
         } catch {
             alert = describe(error)
         }
-        await refresh()
+        withAnimation(Self.motion) { uploads.removeAll { $0.id == upload.id } }
     }
 
     /// The server deletes the photo as it hands it over: this works once.
@@ -107,6 +211,12 @@ final class AppModel {
             guard let image = UIImage(data: try await API.openPhoto(photo.id)) else {
                 alert = "That photo couldn't be shown."
                 return nil
+            }
+            // The server has marked it opened; show that now rather than after the refresh.
+            if let i = thread.firstIndex(where: { $0.id == photo.id }), thread[i].openedAt == nil {
+                withAnimation(Self.motion) {
+                    thread[i] = PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: .now, play: photo.play, save: photo.save)
+                }
             }
             return image
         } catch {
@@ -130,10 +240,8 @@ struct ConnectionNotice: View {
 
     var body: some View {
         if let problem = model.connectionProblem {
-            Section {
-                Label(problem, systemImage: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-            }
+            Label(problem, systemImage: "wifi.exclamationmark")
+                .foregroundStyle(.orange)
         }
     }
 }

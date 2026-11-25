@@ -4,16 +4,19 @@ struct MoodTab: View {
     @Environment(AppModel.self) private var model
     @AppStorage("myMood", store: sharedDefaults) private var myMood = ""
     @State private var note = ""
-    @State private var sending: String?
 
     var body: some View {
         NavigationStack {
             List {
-                ConnectionNotice()
+                if model.connectionProblem != nil {
+                    Section { ConnectionNotice() }
+                }
 
                 Section {
                     if let partner = model.partner {
                         PartnerMood(mood: partner)
+                            .id(partner.at) // a new mood transitions in instead of mutating in place
+                            .transition(.blurReplace)
                     } else {
                         ContentUnavailableView(
                             "No Mood Yet",
@@ -30,13 +33,12 @@ struct MoodTab: View {
                         .lineLimit(1...3)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
                         ForEach(moodOptions, id: \.emoji) { option in
-                            MoodButton(option: option, isCurrent: option.emoji == myMood, isSending: sending == option.emoji) {
+                            MoodButton(option: option, isCurrent: option.emoji == myMood) {
                                 Task { await send(option.emoji) }
                             }
                         }
                     }
                     .padding(.vertical, 6)
-                    .disabled(sending != nil)
                 } header: {
                     Text("How Are You Feeling?")
                 } footer: {
@@ -51,8 +53,6 @@ struct MoodTab: View {
     }
 
     private func send(_ emoji: String) async {
-        sending = emoji
-        defer { sending = nil }
         if await model.sendMood(emoji, note: note.trimmingCharacters(in: .whitespacesAndNewlines)) {
             note = ""
         }
@@ -89,17 +89,24 @@ private struct PartnerMood: View {
 private struct MoodButton: View {
     let option: (emoji: String, label: String)
     let isCurrent: Bool
-    let isSending: Bool
     let action: () -> Void
     @ScaledMetric(relativeTo: .title) private var emojiSize = 34
+    @State private var taps = 0
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            taps += 1
+            action()
+        } label: {
             VStack(spacing: 4) {
-                ZStack {
-                    Text(option.emoji).font(.system(size: emojiSize)).opacity(isSending ? 0.3 : 1)
-                    if isSending { ProgressView() }
-                }
+                Text(option.emoji)
+                    .font(.system(size: emojiSize))
+                    .keyframeAnimator(initialValue: 1.0, trigger: taps) { content, scale in
+                        content.scaleEffect(scale)
+                    } keyframes: { _ in
+                        SpringKeyframe(1.3, duration: 0.12)
+                        SpringKeyframe(1.0, duration: 0.35, spring: .bouncy)
+                    }
                 Text(option.label)
                     .font(.caption)
                     .lineLimit(2)
@@ -109,8 +116,9 @@ private struct MoodButton: View {
             .frame(maxWidth: .infinity, minHeight: 80)
             .background(isCurrent ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill), in: .rect(cornerRadius: 14))
             .overlay {
-                if isCurrent { RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 2) }
+                RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 2).opacity(isCurrent ? 1 : 0)
             }
+            .animation(AppModel.motion, value: isCurrent)
         }
         // A list row with several buttons needs .plain, or a tap anywhere fires all of them.
         .buttonStyle(.plain)

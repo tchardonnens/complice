@@ -24,6 +24,8 @@
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Complice uses the camera to take a view-once photo for your partner.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Complice saves a Play Mood photo to your library when its sender allows it.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>
