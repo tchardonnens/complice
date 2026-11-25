@@ -70,6 +70,16 @@ enum PokesAPI {
         return try await fetch(req)
     }
 
+    /// Where the server pushes "new photo" notifications for me. `sandbox` for Xcode (debug) installs.
+    static func registerDevice(token: String, sandbox: Bool) async throws {
+        struct Body: Encodable { let name: String; let token: String; let sandbox: Bool }
+        var req = try request(url("devices"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(name: name, token: token, sandbox: sandbox))
+        _ = try await fetch(req)
+    }
+
     private static let decoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .secondsSince1970

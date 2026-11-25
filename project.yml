@@ -23,6 +23,7 @@ targets:
       path: Complice/Complice.entitlements
       properties:
         com.apple.security.application-groups: [group.com.tchardonnens.complice]
+        aps-environment: development # the App Store export switches it to production
     info:
       path: Complice/Info.plist
       properties:

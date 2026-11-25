@@ -1,6 +1,7 @@
 //! Complice: each person posts their current mood ("poke") and view-once photos for their partner.
 //! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
 //! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
+//! A new photo triggers an APNs push to the partner; the APNs key is read from OpenBao KV.
 
 use axum::{
     body::Bytes,
@@ -17,7 +18,7 @@ use std::{
     collections::HashMap,
     env, fs,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 
@@ -52,6 +53,20 @@ struct NewPoke {
     note: String,
 }
 
+/// Where to push a person's notifications. `sandbox` is true for Xcode (debug) installs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Device {
+    token: String,
+    sandbox: bool,
+}
+
+#[derive(Deserialize)]
+struct NewDevice {
+    name: String,
+    token: String,
+    sandbox: bool,
+}
+
 #[derive(Deserialize)]
 struct Me {
     me: String,
@@ -72,12 +87,15 @@ struct Store {
     couples: Couples,
     /// couple code -> photos not yet opened
     photos: HashMap<String, Vec<Photo>>,
+    /// couple code -> name -> push device. Defaulted: files from before push notifications lack it.
+    #[serde(default)]
+    devices: HashMap<String, HashMap<String, Device>>,
 }
 
 fn parse_store(plain: &[u8]) -> Store {
     serde_json::from_slice(plain).unwrap_or_else(|_| Store {
         couples: serde_json::from_slice(plain).expect("data file is not valid JSON"),
-        photos: HashMap::new(),
+        ..Store::default()
     })
 }
 
@@ -88,6 +106,9 @@ struct App {
     photos_dir: String,
     /// None only with DEV_PLAINTEXT=1, for running locally without OpenBao.
     bao: Option<Bao>,
+    /// APNs provider token and when it was made; Apple rejects refreshing it more than every 20 min.
+    apns_jwt: Mutex<Option<(String, Instant)>>,
+    apns_topic: String,
 }
 
 type Error = (StatusCode, &'static str);
@@ -110,7 +131,8 @@ async fn main() {
         Err(_) if env::var("DEV_PLAINTEXT").as_deref() == Ok("1") => None,
         Err(_) => panic!("set BAO_ADDR (or DEV_PLAINTEXT=1 for local development)"),
     };
-    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao });
+    let apns_topic = env::var("APNS_TOPIC").unwrap_or_else(|_| "com.tchardonnens.complice".into());
+    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic });
 
     // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
     if let Ok(bytes) = fs::read(&app.path) {
@@ -131,6 +153,7 @@ async fn main() {
         .route("/pokes", get(partner_poke).post(send_poke))
         .route("/photos", get(pending_photos).post(send_photo))
         .route("/photos/sent", get(sent_photos))
+        .route("/devices", post(register_device))
         .route("/photos/{id}/open", post(open_photo))
         .route("/health", get(|| async { "ok" }))
         // The app sends JPEGs of at most 2048 px, well under this.
@@ -180,9 +203,42 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     let mut store = app.store.lock().await;
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     write_atomic(&app.photo_path(&id), sealed)?;
-    store.photos.entry(code.into()).or_default().push(Photo { id, from, at: now(), opened_at: None });
+    store.photos.entry(code.into()).or_default().push(Photo { id, from: from.clone(), at: now(), opened_at: None });
     app.save(&store).await?;
+    let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
+    drop(store);
+    // Pushed in the background so the upload answers right away; a failed push only gets logged.
+    let (app, code) = (app.clone(), code.to_string());
+    tokio::spawn(async move {
+        for device in partners {
+            app.push(&code, &device, &format!("📸 {from} sent you a photo")).await;
+        }
+    });
     Ok(StatusCode::CREATED)
+}
+
+/// The app calls this on every launch; it's a no-op unless the token or environment changed.
+async fn register_device(State(app): State<Arc<App>>, headers: HeaderMap, Json(d): Json<NewDevice>) -> Result<StatusCode, Error> {
+    let code = couple_code(&headers)?;
+    check_name(&d.name)?;
+    if !(32..=200).contains(&d.token.len()) || !d.token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err((StatusCode::BAD_REQUEST, "invalid device token"));
+    }
+    let name = d.name.trim().to_string();
+    let device = Device { token: d.token, sandbox: d.sandbox };
+    let mut store = app.store.lock().await;
+    if is_full(&store.couples, code, &name) {
+        return Err((StatusCode::CONFLICT, FULL));
+    }
+    let devices = store.devices.entry(code.into()).or_default();
+    if devices.get(&name) == Some(&device) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // A phone renamed in Settings keeps its token: it must not stay registered under the old name too.
+    devices.retain(|_, d| d.token != device.token);
+    devices.insert(name, device);
+    app.save(&store).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Photos the partner sent that I haven't opened yet, oldest first.
@@ -247,6 +303,61 @@ impl App {
             }),
             None => Ok(sealed),
         }
+    }
+
+    /// Logs every failure; a device APNs says is gone (app deleted) is unregistered.
+    async fn push(&self, code: &str, device: &Device, body: &str) {
+        match self.send_push(device, body).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut store = self.store.lock().await;
+                if let Some(devices) = store.devices.get_mut(code) {
+                    devices.retain(|_, d| d.token != device.token);
+                    let _ = self.save(&store).await;
+                }
+            }
+            Err(e) => eprintln!("push failed: {e}"),
+        }
+    }
+
+    /// Ok(false) when APNs answers 410: the token is no longer valid.
+    async fn send_push(&self, device: &Device, body: &str) -> Result<bool, BoxError> {
+        let bao = self.bao.as_ref().ok_or("push needs OpenBao for the APNs key")?;
+        let host = if device.sandbox { "api.sandbox.push.apple.com" } else { "api.push.apple.com" };
+        let res = bao
+            .http
+            .post(format!("https://{host}/3/device/{}", device.token))
+            .header("authorization", format!("bearer {}", self.apns_jwt(bao).await?))
+            .header("apns-topic", &self.apns_topic)
+            .header("apns-push-type", "alert")
+            .header("apns-priority", "10")
+            .json(&json!({ "aps": { "alert": { "title": "Complice", "body": body }, "sound": "default" } }))
+            .send()
+            .await?;
+        match res.status().as_u16() {
+            200 => Ok(true),
+            410 => Ok(false),
+            status => Err(format!("APNs {status}: {}", res.text().await.unwrap_or_default()).into()),
+        }
+    }
+
+    /// Reads the key from OpenBao (secret/apps/complice-apns: APNS_KEY_ID, APNS_TEAM_ID, APNS_KEY as PEM)
+    /// when the cached token is older than 50 minutes; Apple accepts a token for an hour.
+    async fn apns_jwt(&self, bao: &Bao) -> Result<String, BoxError> {
+        let mut cached = self.apns_jwt.lock().await;
+        if let Some((jwt, made)) = &*cached
+            && made.elapsed() < Duration::from_secs(50 * 60)
+        {
+            return Ok(jwt.clone());
+        }
+        let secret = bao.read("secret/data/apps/complice-apns").await?;
+        let field = |k: &str| secret["data"][k].as_str().map(str::to_owned).ok_or(format!("complice-apns has no {k}"));
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(field("APNS_KEY_ID")?);
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(field("APNS_KEY")?.as_bytes())?;
+        let jwt = jsonwebtoken::encode(&header, &json!({ "iss": field("APNS_TEAM_ID")?, "iat": now() }), &key)?;
+        *cached = Some((jwt.clone(), Instant::now()));
+        Ok(jwt)
     }
 
     async fn save(&self, store: &Store) -> Result<(), Error> {
@@ -340,20 +451,8 @@ impl Bao {
         Ok(BASE64_STANDARD.decode(data["plaintext"].as_str().ok_or("no plaintext")?)?)
     }
 
-    // shortcut: logs in before every call (short-lived token, no renewal); fine at a few writes a day,
-    // cache the token until its TTL if write volume grows.
     async fn transit(&self, op: &str, body: Value) -> Result<Value, BoxError> {
-        let jwt = fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/token")?;
-        let login: Value = self
-            .http
-            .post(format!("{}/v1/auth/kubernetes/login", self.addr))
-            .json(&json!({ "role": self.role, "jwt": jwt }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let token = login["auth"]["client_token"].as_str().ok_or("login returned no token")?;
+        let token = self.login().await?;
         let res: Value = self
             .http
             .post(format!("{}/v1/transit/{op}/{}", self.addr, self.key))
@@ -365,6 +464,37 @@ impl Bao {
             .json()
             .await?;
         Ok(res["data"].clone())
+    }
+
+    /// A KV v2 read: `path` like "secret/data/apps/x"; returns its `data` (with the keys under "data").
+    async fn read(&self, path: &str) -> Result<Value, BoxError> {
+        let token = self.login().await?;
+        let res: Value = self
+            .http
+            .get(format!("{}/v1/{path}", self.addr))
+            .header("X-Vault-Token", token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(res["data"].clone())
+    }
+
+    // shortcut: logs in before every call (short-lived token, no renewal); fine at a few writes a day,
+    // cache the token until its TTL if write volume grows.
+    async fn login(&self) -> Result<String, BoxError> {
+        let jwt = fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/token")?;
+        let login: Value = self
+            .http
+            .post(format!("{}/v1/auth/kubernetes/login", self.addr))
+            .json(&json!({ "role": self.role, "jwt": jwt }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(login["auth"]["client_token"].as_str().ok_or("login returned no token")?.to_owned())
     }
 }
 
@@ -410,11 +540,15 @@ mod tests {
         let old = serde_json::to_vec(&couples).unwrap();
         assert_eq!(parse_store(&old).couples, couples);
 
-        let mut store = Store { couples, photos: HashMap::new() };
+        let mut store = Store { couples, ..Store::default() };
         store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), at: 0, opened_at: None }]);
         assert_eq!(parse_store(&serde_json::to_vec(&store).unwrap()), store);
         assert_eq!(waiting_for(&store, "code1234", "ana"), vec![]);
         assert_eq!(waiting_for(&store, "code1234", "ben").len(), 1);
+
+        // Files from before devices existed still load as a Store, not through the bare-Couples fallback.
+        let no_devices = br#"{"couples":{"c":{"ana":{"from":"ana","mood":"x","at":0}}},"photos":{}}"#;
+        assert_eq!(parse_store(no_devices).couples["c"]["ana"].mood, "x");
 
         // Records written before opened_at existed load as unopened.
         let old_photo = br#"{"couples":{},"photos":{"c":[{"id":"1","from":"ana","at":0}]}}"#;
@@ -432,7 +566,7 @@ mod tests {
         assert_eq!(list.len(), KEEP_OPENED + 1); // the oldest opened record was dropped
         assert_eq!(list[0].id, "1");
         assert_eq!(list.iter().filter(|p| p.opened_at.is_none()).count(), 1); // the unopened one stays
-        let store = Store { couples: Couples::default(), photos: HashMap::from([("c".into(), list)]) };
+        let store = Store { photos: HashMap::from([("c".into(), list)]), ..Store::default() };
         assert_eq!(waiting_for(&store, "c", "ben").len(), 1);
     }
 }

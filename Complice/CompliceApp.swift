@@ -1,10 +1,39 @@
 import SwiftUI
+import UserNotifications
 import WidgetKit
 
 @main
 struct CompliceApp: App {
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
+
     var body: some Scene {
         WindowGroup { ContentView() }
+    }
+}
+
+/// Push plumbing: hands the APNs token to the server and shows banners while the app is open.
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func application(_ app: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        #if DEBUG
+        let sandbox = true // Xcode installs get sandbox APNs tokens; TestFlight/App Store get production ones
+        #else
+        let sandbox = false
+        #endif
+        Task { try? await PokesAPI.registerDevice(token: token, sandbox: sandbox) }
+    }
+
+    func application(_ app: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        print("push registration failed: \(error)")
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .list]
     }
 }
 
@@ -117,6 +146,10 @@ struct ContentView: View {
             async let sent = PokesAPI.sentPhotos()
             (partner, photos, sentPhotos) = try await (poke, pending, sent)
             error = nil
+            // Settings work, so register for pushes; the server ignores a token it already has.
+            if (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
             self.error = error.localizedDescription
