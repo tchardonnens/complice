@@ -1,0 +1,5 @@
+server/target/
+server/pokes.json
+*.xcodeproj/
+build/
+.DS_Store

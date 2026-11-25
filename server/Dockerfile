@@ -1,0 +1,12 @@
+FROM rust:1-slim-trixie AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+RUN cargo build --release
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/complice-server /usr/local/bin/complice-server
+USER nobody
+EXPOSE 8080
+CMD ["complice-server"]

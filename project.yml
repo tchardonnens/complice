@@ -1,0 +1,57 @@
+name: Complice
+options:
+  bundleIdPrefix: com.tchardonnens
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 3VNDG43TGZ
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  Complice:
+    type: application
+    platform: iOS
+    sources: [Complice, Shared]
+    dependencies:
+      - target: CompliceWidget
+    entitlements:
+      path: Complice/Complice.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.tchardonnens.complice]
+    info:
+      path: Complice/Info.plist
+      properties:
+        CFBundleDisplayName: Complice
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true   # plain http to a server on the LAN (e.g. http://mymac.local:8080)
+        NSLocalNetworkUsageDescription: Complice connects to your server on the local network.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
+  CompliceWidget:
+    type: app-extension
+    platform: iOS
+    sources: [CompliceWidget, Shared]
+    entitlements:
+      path: CompliceWidget/CompliceWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.tchardonnens.complice]
+    info:
+      path: CompliceWidget/Info.plist
+      properties:
+        CFBundleDisplayName: Complice
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.widget
