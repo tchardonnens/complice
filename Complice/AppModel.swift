@@ -22,6 +22,8 @@ final class AppModel {
     /// iOS hasn't asked about notifications yet: the Photos tab offers to turn them on, in context
     /// rather than at launch.
     var canAskForNotifications = false
+    /// The user said no (or turned them off): only Settings can turn them back on.
+    var notificationsDenied = false
     /// Bumped after each successful send, to trigger haptics.
     var sentCount = 0
 
@@ -52,6 +54,7 @@ final class AppModel {
             WidgetCenter.shared.reloadAllTimelines()
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
             canAskForNotifications = status == .notDetermined
+            notificationsDenied = status == .denied
             // The server ignores a token it already has, so registering on every refresh is cheap.
             if status == .authorized || status == .provisional { UIApplication.shared.registerForRemoteNotifications() }
         } catch is CancellationError {

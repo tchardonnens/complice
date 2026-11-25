@@ -22,7 +22,7 @@ struct PhotosTab: View {
                 ScrollView {
                     LazyVStack(spacing: 14) {
                         ConnectionNotice()
-                        if model.canAskForNotifications { NotificationCard() }
+                        if model.canAskForNotifications || model.notificationsDenied { NotificationCard() }
                         PlayMoodCard()
                         if model.thread.isEmpty {
                             ContentUnavailableView(
@@ -125,17 +125,28 @@ struct PhotosTab: View {
     }
 }
 
-/// Offers notifications in context, instead of asking at launch.
+/// Offers notifications in context, instead of asking at launch. Once someone has said no, iOS
+/// won't ask again, so the card sends them to Settings instead.
 private struct NotificationCard: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Know When a Photo Arrives", systemImage: "bell.badge").font(.headline)
-            Text("Get a notification when \(model.partnerName) sends you a photo or opens yours.")
+            Label(model.notificationsDenied ? "Notifications Are Off" : "Know When a Photo Arrives",
+                  systemImage: model.notificationsDenied ? "bell.slash" : "bell.badge")
+                .font(.headline)
+            Text(model.notificationsDenied
+                ? "You won't know when \(model.partnerName) sends you a photo. Turn on notifications for Complice in Settings."
+                : "Get a notification when \(model.partnerName) sends you a photo or opens yours.")
                 .foregroundStyle(.secondary)
-            Button("Turn On Notifications") { Task { await model.enableNotifications() } }
-                .buttonStyle(.borderedProminent)
+            if model.notificationsDenied {
+                Button("Open Settings") { openURL(URL(string: UIApplication.openNotificationSettingsURLString)!) }
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button("Turn On Notifications") { Task { await model.enableNotifications() } }
+                    .buttonStyle(.borderedProminent)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()

@@ -483,6 +483,11 @@ impl App {
 
     /// Pushes in the background so the request answers right away; a failed push only gets logged.
     fn notify(self: &Arc<Self>, code: &str, devices: Vec<Device>, body: String) {
+        if devices.is_empty() {
+            // The usual reason a notification "doesn't arrive": the recipient never allowed them.
+            println!("push skipped, recipient has no registered device: {body}");
+            return;
+        }
         let (app, code) = (self.clone(), code.to_string());
         tokio::spawn(async move {
             for device in devices {
@@ -518,7 +523,7 @@ impl App {
     /// Logs every failure; a device APNs says is gone (app deleted) is unregistered.
     async fn push(&self, code: &str, device: &Device, body: &str) {
         match self.send_push(device, body).await {
-            Ok(true) => {}
+            Ok(true) => println!("push sent ({}): {body}", if device.sandbox { "sandbox" } else { "production" }),
             Ok(false) => {
                 let mut store = self.store.lock().await;
                 if let Some(devices) = store.devices.get_mut(code) {
