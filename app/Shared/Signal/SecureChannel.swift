@@ -273,7 +273,6 @@ enum SecureChannel {
     /// The photo's JPEG. The key is checked before downloading: the server deletes a view-once
     /// photo as it hands it over, so a missing key found afterwards would lose the photo.
     static func openPhoto(_ photo: PhotoInfo) async throws -> Data {
-        guard photo.e2e == true else { return try await API.openPhoto(photo.id) }
         guard let key = try photoKey(photo.id) else { throw ChannelError.photoKeyMissing }
         return try PhotoCrypto.open(try await API.openPhoto(photo.id), key: key)
     }

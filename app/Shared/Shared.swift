@@ -49,8 +49,6 @@ struct PhotoInfo: Codable, Identifiable, Equatable {
     let openedAt: Date?
     var play: Bool? = nil
     var save: String? = nil
-    /// Encrypted on the sender's phone; its key arrived through Signal.
-    var e2e: Bool? = nil
 }
 
 /// A phone's public Signal keys as the server stores them (base64), snake_case on the wire.
@@ -141,7 +139,7 @@ enum API {
     /// Uploads a photo already encrypted on this phone, under an id this phone chose (its key went
     /// to the partner through Signal first, so the photo never arrives without it).
     static func sendPhoto(sealed: Data, id: String) async throws {
-        var req = try request(url("photos", from: true, extra: [URLQueryItem(name: "e2e", value: "true"), URLQueryItem(name: "id", value: id)]))
+        var req = try request(url("photos", from: true, extra: [URLQueryItem(name: "id", value: id)]))
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.httpBody = sealed
@@ -188,11 +186,6 @@ enum API {
     /// Photos from the partner not opened yet.
     static func pendingPhotos() async throws -> [PhotoInfo] {
         try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos", me: true))))
-    }
-
-    /// Photos I sent, newest first; `openedAt` is set once my partner has viewed one.
-    static func sentPhotos() async throws -> [PhotoInfo] {
-        try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos/sent", me: true))))
     }
 
     /// Fetches the photo; the server deletes it in the same call, so this works once.

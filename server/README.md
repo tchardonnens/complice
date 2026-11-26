@@ -3,9 +3,12 @@
 Rust (axum) relay for the Complice app: key directory, encrypted message queues, sealed photos,
 Play Mood state, push notifications. State is one JSON file plus a folder of photos.
 
+The server holds nothing it can read: messages, moods and photos are encrypted on the phones,
+and couples are stored under the SHA-256 of their code, so the data file isn't a login either.
+
 ```sh
 cd server
-DEV_PLAINTEXT=1 cargo run   # local, unencrypted at rest
+cargo run    # listens on 0.0.0.0:8080, data in ./complice.json and ./photos
 cargo test
 ```
 
@@ -16,10 +19,8 @@ cargo test
 | `BIND` | `0.0.0.0:8080` | Listen address. |
 | `DATA` | `complice.json` | The data file. |
 | `PHOTOS` | `photos` | Folder for sealed photos. |
-| `BAO_ADDR` | none | OpenBao address. Required unless `DEV_PLAINTEXT=1`: the data file is encrypted with OpenBao transit. |
-| `BAO_ROLE`, `BAO_TRANSIT_KEY` | `complice` | OpenBao Kubernetes auth role and transit key. |
-| `DEV_PLAINTEXT` | unset | `1` stores data unencrypted, for local development only. |
-| `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic; the APNs key is read from OpenBao. |
+| `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY` | unset | The APNs signing key (`APNS_KEY` is the .p8 PEM). Without all three, push notifications are off. |
+| `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic: the app's bundle id. |
 | `SIGNUPS` | `open` | `closed` answers only couple codes already on the server. |
 
 Production runs with `SIGNUPS=closed`, so nobody can make up a code to store files on the public server.
@@ -36,4 +37,4 @@ docker buildx build --platform linux/amd64 --load -t ghcr.io/tchardonnens/compli
 docker save ghcr.io/tchardonnens/complice-server:$T | ssh vps sudo k3s ctr images import -
 ```
 
-OpenBao setup (transit key, policy, role, APNs key) is in `k8s-cluster/openbao/README-bootstrap.md`.
+In the cluster the APNs key comes from OpenBao (`secret/apps/complice-apns`) through an ExternalSecret.

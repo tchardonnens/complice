@@ -43,7 +43,7 @@ Icons are [Phosphor](https://phosphoricons.com) (MIT), copied as 24pt vectors in
 The end-to-end tests play both people against a local server:
 
 ```sh
-(cd ../server && DEV_PLAINTEXT=1 BIND=127.0.0.1:18400 cargo run) &
+(cd ../server && BIND=127.0.0.1:18400 cargo run) &
 TEST_RUNNER_COMPLICE_TEST_SERVER=http://127.0.0.1:18400 xcodebuild test -project Complice.xcodeproj \
   -scheme Complice -destination 'platform=iOS Simulator,name=iPhone 16e' CODE_SIGNING_ALLOWED=NO
 ```

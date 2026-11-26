@@ -1,13 +1,13 @@
-//! Complice relay: moods, chat messages and photo keys pass through as Signal ciphertext; photos are stored sealed.
-//! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
-//! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
-//! A new photo pushes the partner, an opened one pushes the sender; the APNs key is read from OpenBao KV.
-//! While an app is open it holds a WebSocket on /events and refreshes whenever its couple changes.
+//! Complice relay. A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most
+//! two names per code, and only the code's SHA-256 is stored.
 //!
-//! End-to-end encryption (Signal Protocol, done on the phones with libsignal): the server is a key
-//! directory (/keys) and a queue of ciphertext messages (/inbox) it cannot read. Photos marked `e2e`
-//! arrive already encrypted and are stored and returned as-is; their keys travel inside /inbox
-//! messages. Older photos (not `e2e`) are still sealed with OpenBao transit.
+//! Everything the two people say to each other is end-to-end encrypted on the phones (Signal
+//! Protocol, libsignal): the server is a key directory (/keys), a queue of ciphertext messages
+//! (/inbox) carrying moods, chat messages and photo keys, and a store of photos sealed on the
+//! phone (/photos). It never has a key that opens any of it.
+//!
+//! A new photo or message pushes the partner, an opened photo pushes the sender. While an app is
+//! open it holds a WebSocket on /events and refreshes whenever its couple changes.
 //!
 //! The server is public, so with SIGNUPS=closed it only answers couple codes it already knows:
 //! nobody can make up a code to store files here. Set SIGNUPS=open while a new couple joins.
@@ -24,9 +24,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{prelude::BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -34,15 +34,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, Mutex};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Mood {
-    from: String,
-    mood: String,
-    #[serde(default)]
-    note: String,
-    at: u64,
-}
 
 /// A view-once photo. Until it's opened its encrypted bytes are in `<photos>/<id>.enc`; after,
 /// only this record stays (so the sender sees "Opened"), and the oldest opened ones are pruned.
@@ -58,7 +49,7 @@ struct Photo {
     play: bool,
     #[serde(default)]
     save: Save,
-    /// Encrypted on the sender's phone; the server never had the key.
+    // shortcut: always true; app builds before 2611270100 decrypt only photos marked `e2e`. Remove once both phones run a newer build.
     #[serde(default)]
     e2e: bool,
 }
@@ -159,16 +150,8 @@ struct Answer {
     allow: bool,
 }
 
-/// Opened photo records kept per couple for the sender's Sent/Opened list.
+/// Opened photo records kept per couple, so the sender still sees "Opened".
 const KEEP_OPENED: usize = 20;
-
-#[derive(Deserialize)]
-struct NewMood {
-    from: String,
-    mood: String,
-    #[serde(default)]
-    note: String,
-}
 
 /// Where to push a person's notifications. `sandbox` is true for Xcode (debug) installs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,50 +175,35 @@ struct Me {
 #[derive(Deserialize)]
 struct Sender {
     from: String,
-    #[serde(default)]
-    e2e: bool,
-    /// An e2e sender picks the id, so the photo's key can reach the partner before the photo does.
+    /// The sender picks the id, so the photo's key can reach the partner before the photo does.
     id: Option<String>,
 }
 
-/// couple code -> name -> latest mood sent by that name
-type Couples = HashMap<String, HashMap<String, Mood>>;
-
-/// Everything persisted, encrypted as one blob. Fields are required on purpose: a file in the
-/// older format (a bare `Couples` map) must fail to parse as `Store` rather than load as empty.
+/// Everything persisted, as one JSON file. Every map is keyed by the couple's id: the SHA-256 of
+/// its code, so the file holds nothing that works as a login. All fields are required, so a file
+/// that isn't a Complice store fails to load instead of starting empty.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Store {
-    couples: Couples,
-    /// couple code -> photos not yet opened
+    /// couple -> photos, oldest first; opened ones stay as records
     photos: HashMap<String, Vec<Photo>>,
-    /// couple code -> name -> push device. Defaulted: files from before push notifications lack it.
-    #[serde(default)]
+    /// couple -> name -> push device
     devices: HashMap<String, HashMap<String, Device>>,
-    /// couple code -> Play Mood; absent means off.
-    #[serde(default)]
+    /// couple -> Play Mood; absent means off
     play: HashMap<String, Play>,
-    /// couple code -> name -> that phone's public Signal keys
-    #[serde(default)]
+    /// couple -> name -> that phone's public Signal keys
     keys: HashMap<String, HashMap<String, KeyBundle>>,
-    /// couple code -> recipient -> ciphertexts waiting for them, oldest first
-    #[serde(default)]
+    /// couple -> recipient -> ciphertexts waiting for them, oldest first
     inbox: HashMap<String, HashMap<String, Vec<Envelope>>>,
 }
 
-fn parse_store(plain: &[u8]) -> Store {
-    serde_json::from_slice(plain).unwrap_or_else(|_| Store {
-        couples: serde_json::from_slice(plain).expect("data file is not valid JSON"),
-        ..Store::default()
-    })
-}
-
 struct App {
-    /// Held across encrypt + write so saves land in order.
+    /// Held across the write so saves land in order.
     store: Mutex<Store>,
     path: String,
     photos_dir: String,
-    /// None only with DEV_PLAINTEXT=1, for running locally without OpenBao.
-    bao: Option<Bao>,
+    http: reqwest::Client,
+    /// None when the APNS_* variables aren't set (local runs): no push notifications.
+    apns: Option<Apns>,
     /// APNs provider token and when it was made; Apple rejects refreshing it more than every 20 min.
     apns_jwt: Mutex<Option<(String, Instant)>>,
     apns_topic: String,
@@ -254,40 +222,32 @@ async fn main() {
     let path = env::var("DATA").unwrap_or_else(|_| "complice.json".into());
     let photos_dir = env::var("PHOTOS").unwrap_or_else(|_| "photos".into());
     fs::create_dir_all(&photos_dir).expect("could not create the photos directory");
-    // Fail closed: without OpenBao the server refuses to start unless plaintext is asked for explicitly.
-    let bao = match env::var("BAO_ADDR") {
-        Ok(addr) => Some(Bao {
-            addr,
-            role: env::var("BAO_ROLE").unwrap_or_else(|_| "complice".into()),
-            key: env::var("BAO_TRANSIT_KEY").unwrap_or_else(|_| "complice".into()),
-            http: reqwest::Client::new(),
-        }),
-        Err(_) if env::var("DEV_PLAINTEXT").as_deref() == Ok("1") => None,
-        Err(_) => panic!("set BAO_ADDR (or DEV_PLAINTEXT=1 for local development)"),
-    };
+    let apns = Apns::from_env();
+    if apns.is_none() {
+        println!("push notifications off: set APNS_KEY_ID, APNS_TEAM_ID and APNS_KEY");
+    }
     let apns_topic = env::var("APNS_TOPIC").unwrap_or_else(|_| "com.tchardonnens.complice".into());
-    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic, events: broadcast::channel(64).0, signups_open: env::var("SIGNUPS").as_deref() != Ok("closed") });
+    // A corrupt file stops the server instead of being silently replaced by an empty store.
+    let store = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).expect("the data file is not a Complice store"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
+        Err(e) => panic!("could not read the data file: {e}"),
+    };
+    let app = Arc::new(App {
+        store: Mutex::new(store),
+        path,
+        photos_dir,
+        http: reqwest::Client::new(),
+        apns,
+        apns_jwt: Mutex::new(None),
+        apns_topic,
+        events: broadcast::channel(64).0,
+        signups_open: env::var("SIGNUPS").as_deref() != Ok("closed"),
+    });
     println!("signups {}", if app.signups_open { "open" } else { "closed" });
 
-    // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
-    if let Ok(bytes) = fs::read(&app.path) {
-        let mut tries = 0;
-        let plain = loop {
-            match app.unseal(bytes.clone()).await {
-                Ok(plain) => break plain,
-                // A new pod's network policy takes a few seconds to let it reach OpenBao.
-                Err(_) if tries < 15 => tries += 1,
-                Err(e) => panic!("could not decrypt the data file: {e:?}"),
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        };
-        *app.store.lock().await = parse_store(&plain);
-    }
-
     let router = Router::new()
-        .route("/moods", get(partner_mood).post(send_mood))
         .route("/photos", get(pending_photos).post(send_photo))
-        .route("/photos/sent", get(sent_photos))
         .route("/devices", post(register_device))
         .route("/events", get(events))
         .route("/keys", axum::routing::put(publish_keys))
@@ -314,32 +274,10 @@ async fn main() {
     axum::serve(listener, router).await.unwrap();
 }
 
-async fn send_mood(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Json<NewMood>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
-    check_name(&p.from)?;
-    if p.mood.is_empty() || p.mood.chars().count() > 16 || p.note.chars().count() > 140 {
-        return Err((StatusCode::BAD_REQUEST, "mood must be 1-16 characters, note at most 140"));
-    }
-    let entry = Mood { from: p.from.trim().into(), mood: p.mood, note: p.note, at: now() };
-
-    let mut store = app.store.lock().await;
-    record(&mut store, code, entry).map_err(|e| (StatusCode::CONFLICT, e))?;
-    app.save(&store).await?;
-    app.changed(code);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The partner's latest mood, or `null` when they haven't shared one yet.
-async fn partner_mood(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Option<Mood>>, Error> {
-    let code = couple_code(&headers)?;
-    check_name(&me)?;
-    Ok(Json(partner(&app.store.lock().await.couples, code, me.trim()).cloned()))
-}
-
-/// Body: the JPEG bytes, or with `e2e=true` the photo already encrypted on the sender's phone.
-/// Answers the new photo's id; an e2e sender passes it to the partner with the photo's key.
-async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from, e2e, id: chosen }): Query<Sender>, body: Bytes) -> Result<(StatusCode, Json<Value>), Error> {
-    let code = couple_code(&headers)?;
+/// Body: the photo, already encrypted on the sender's phone; its key travels through /inbox.
+/// Answers the new photo's id.
+async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from, id: chosen }): Query<Sender>, body: Bytes) -> Result<(StatusCode, Json<Value>), Error> {
+    let code = &couple_code(&headers)?;
     check_name(&from)?;
     let from = from.trim().to_string();
     if body.is_empty() {
@@ -348,9 +286,6 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     if is_full(&*app.store.lock().await, code, &from) {
         return Err((StatusCode::CONFLICT, FULL));
     }
-    // Encrypting a photo takes a while; do it before taking the lock.
-    let sealed = if e2e { body.to_vec() } else { app.seal(body.to_vec()).await? };
-
     let mut store = app.store.lock().await;
     let id = match chosen {
         // It becomes a file name: only letters, digits and dashes.
@@ -361,9 +296,9 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
     if store.photos.get(code).is_some_and(|l| l.iter().any(|p| p.id == id)) {
         return Err((StatusCode::CONFLICT, "a photo with this id already exists"));
     }
-    write_atomic(&app.photo_path(&id), sealed)?;
+    write_atomic(&app.photo_path(&id), &body)?;
     let play = matches!(store.play.get(code), Some(Play::On { .. }));
-    store.photos.entry(code.into()).or_default().push(Photo { id: id.clone(), from: from.clone(), at: now(), play, e2e, ..Photo::default() });
+    store.photos.entry(code.into()).or_default().push(Photo { id: id.clone(), from: from.clone(), at: now(), play, e2e: true, ..Photo::default() });
     app.save(&store).await?;
     app.changed(code);
     let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
@@ -373,7 +308,7 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
 
 /// The app calls this on every launch; it's a no-op unless the token or environment changed.
 async fn register_device(State(app): State<Arc<App>>, headers: HeaderMap, Json(d): Json<NewDevice>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&d.name)?;
     if !(32..=200).contains(&d.token.len()) || !d.token.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err((StatusCode::BAD_REQUEST, "invalid device token"));
@@ -397,25 +332,15 @@ async fn register_device(State(app): State<Arc<App>>, headers: HeaderMap, Json(d
 
 /// Photos the partner sent that I haven't opened yet, oldest first.
 async fn pending_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let store = app.store.lock().await;
     Ok(Json(waiting_for(&store, code, me.trim())))
 }
 
-/// Photos I sent, newest first, with when each was opened (null while it's waiting).
-async fn sent_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
-    let code = couple_code(&headers)?;
-    check_name(&me)?;
-    let store = app.store.lock().await;
-    let mut sent: Vec<Photo> = store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from == me.trim()).cloned().collect());
-    sent.reverse();
-    Ok(Json(sent))
-}
-
 /// Returns the photo once and deletes its bytes: a second open is a 404.
 async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<impl IntoResponse, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let mut store = app.store.lock().await;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
@@ -424,12 +349,10 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
     let i = list.iter().position(|p| p.id == id && can_open(p, me.trim(), play_on)).ok_or(gone)?;
     let path = app.photo_path(&id);
-    let sealed = fs::read(&path).map_err(|e| {
+    let photo = fs::read(&path).map_err(|e| {
         eprintln!("photo read failed: {e}");
         (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
     })?;
-    let e2e = list[i].e2e;
-    let jpeg = if e2e { sealed } else { app.unseal(sealed).await? };
     let sender = list[i].from.clone();
     let replayable = list[i].play && play_on;
     if list[i].opened_at.is_none() {
@@ -442,14 +365,13 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     if !replayable {
         let _ = fs::remove_file(&path);
     }
-    let kind = if e2e { "application/octet-stream" } else { "image/jpeg" };
-    Ok(([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")], jpeg))
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], photo))
 }
 
 /// Publishes (or replaces, after a reinstall) my phone's public keys. A replaced identity key makes
 /// my partner's app stop and ask them to verify the new safety number.
 async fn publish_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(bundle): Json<KeyBundle>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     check_bundle(&bundle)?;
     let me = me.trim().to_string();
@@ -464,7 +386,7 @@ async fn publish_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me 
 }
 
 async fn add_prekeys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(more): Json<Vec<OneTimeKey>>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let mut store = app.store.lock().await;
     let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(me.trim())).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
@@ -477,7 +399,7 @@ async fn add_prekeys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me {
 }
 
 async fn partner_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<PartnerKeys>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let mut store = app.store.lock().await;
     let none = (StatusCode::NOT_FOUND, "your partner hasn't set up encryption yet");
@@ -490,7 +412,7 @@ async fn partner_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me 
 
 /// Whether my keys are published and how many one-time prekeys remain (the app tops them up).
 async fn key_count(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Value>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let store = app.store.lock().await;
     let mine = store.keys.get(code).and_then(|k| k.get(me.trim()));
@@ -499,7 +421,7 @@ async fn key_count(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { m
 
 /// Queues a ciphertext for my partner. The server can't read it; order is kept per recipient.
 async fn send_envelope(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from, .. }): Query<Sender>, Json(e): Json<NewEnvelope>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&from)?;
     let from = from.trim().to_string();
     if !matches!(e.kind, 2 | 3) || e.body.is_empty() || e.body.len() > 64 * 1024 {
@@ -523,7 +445,7 @@ async fn send_envelope(State(app): State<Arc<App>>, headers: HeaderMap, Query(Se
 
 /// Ciphertexts waiting for me, oldest first. They stay until I acknowledge them.
 async fn read_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Envelope>>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let store = app.store.lock().await;
     Ok(Json(store.inbox.get(code).and_then(|i| i.get(me.trim())).cloned().unwrap_or_default()))
@@ -531,7 +453,7 @@ async fn read_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { 
 
 /// Deletes the ciphertexts I've processed. Acknowledging an id twice is harmless.
 async fn ack_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(Ack { ids }): Json<Ack>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let mut store = app.store.lock().await;
     if let Some(queue) = store.inbox.get_mut(code).and_then(|i| i.get_mut(me.trim())) {
@@ -543,20 +465,20 @@ async fn ack_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { m
 
 /// Every photo of the couple, both directions, oldest first: the app shows them as a conversation.
 async fn photo_thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     Ok(Json(app.store.lock().await.photos.get(code).cloned().unwrap_or_default()))
 }
 
 async fn get_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     Ok(Json(app.store.lock().await.play.get(code).cloned().unwrap_or_default()))
 }
 
 /// "I want Play Mood": invites the partner, or starts it if the partner already invited me.
 async fn start_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let me = me.trim().to_string();
     let mut store = app.store.lock().await;
@@ -579,7 +501,7 @@ async fn start_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { 
 
 /// Ends Play Mood, or cancels or declines an invitation. Either partner can, alone.
 async fn stop_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let me = me.trim().to_string();
     let mut store = app.store.lock().await;
@@ -604,7 +526,7 @@ async fn stop_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { m
 
 /// The receiver asks the sender to keep a Play Mood photo.
 async fn request_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let me = me.trim().to_string();
     let mut store = app.store.lock().await;
@@ -627,7 +549,7 @@ async fn request_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id):
 
 /// The sender allows or declines a save request.
 async fn answer_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Answer { me, allow }): Query<Answer>) -> Result<StatusCode, Error> {
-    let code = couple_code(&headers)?;
+    let code = &couple_code(&headers)?;
     check_name(&me)?;
     let me = me.trim().to_string();
     let mut store = app.store.lock().await;
@@ -700,26 +622,6 @@ impl App {
         format!("{}/{id}.enc", self.photos_dir)
     }
 
-    async fn seal(&self, plain: Vec<u8>) -> Result<Vec<u8>, Error> {
-        match &self.bao {
-            Some(bao) => bao.encrypt(&plain).await.map_err(|e| {
-                eprintln!("openbao encrypt failed: {e}");
-                (StatusCode::SERVICE_UNAVAILABLE, "could not encrypt")
-            }),
-            None => Ok(plain),
-        }
-    }
-
-    async fn unseal(&self, sealed: Vec<u8>) -> Result<Vec<u8>, Error> {
-        match &self.bao {
-            Some(bao) => bao.decrypt(&sealed).await.map_err(|e| {
-                eprintln!("openbao decrypt failed: {e}");
-                (StatusCode::SERVICE_UNAVAILABLE, "could not decrypt")
-            }),
-            None => Ok(sealed),
-        }
-    }
-
     /// Logs every failure; a device APNs says is gone (app deleted) is unregistered.
     async fn push(&self, code: &str, device: &Device, body: &str) {
         match self.send_push(device, body).await {
@@ -737,12 +639,12 @@ impl App {
 
     /// Ok(false) when APNs answers 410: the token is no longer valid.
     async fn send_push(&self, device: &Device, body: &str) -> Result<bool, BoxError> {
-        let bao = self.bao.as_ref().ok_or("push needs OpenBao for the APNs key")?;
+        let apns = self.apns.as_ref().ok_or("push notifications are off")?;
         let host = if device.sandbox { "api.sandbox.push.apple.com" } else { "api.push.apple.com" };
-        let res = bao
+        let res = self
             .http
             .post(format!("https://{host}/3/device/{}", device.token))
-            .header("authorization", format!("bearer {}", self.apns_jwt(bao).await?))
+            .header("authorization", format!("bearer {}", self.apns_jwt(apns).await?))
             .header("apns-topic", &self.apns_topic)
             .header("apns-push-type", "alert")
             .header("apns-priority", "10")
@@ -756,31 +658,27 @@ impl App {
         }
     }
 
-    /// Reads the key from OpenBao (secret/apps/complice-apns: APNS_KEY_ID, APNS_TEAM_ID, APNS_KEY as PEM)
-    /// when the cached token is older than 50 minutes; Apple accepts a token for an hour.
-    async fn apns_jwt(&self, bao: &Bao) -> Result<String, BoxError> {
+    /// A fresh provider token when the cached one is older than 50 minutes; Apple accepts one for an hour.
+    async fn apns_jwt(&self, apns: &Apns) -> Result<String, BoxError> {
         let mut cached = self.apns_jwt.lock().await;
         if let Some((jwt, made)) = &*cached
             && made.elapsed() < Duration::from_secs(50 * 60)
         {
             return Ok(jwt.clone());
         }
-        let secret = bao.read("secret/data/apps/complice-apns").await?;
-        let field = |k: &str| secret["data"][k].as_str().map(str::to_owned).ok_or(format!("complice-apns has no {k}"));
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-        header.kid = Some(field("APNS_KEY_ID")?);
-        let key = jsonwebtoken::EncodingKey::from_ec_pem(field("APNS_KEY")?.as_bytes())?;
-        let jwt = jsonwebtoken::encode(&header, &json!({ "iss": field("APNS_TEAM_ID")?, "iat": now() }), &key)?;
+        header.kid = Some(apns.key_id.clone());
+        let jwt = jsonwebtoken::encode(&header, &json!({ "iss": apns.team_id, "iat": now() }), &apns.key)?;
         *cached = Some((jwt.clone(), Instant::now()));
         Ok(jwt)
     }
 
     async fn save(&self, store: &Store) -> Result<(), Error> {
-        write_atomic(&self.path, self.seal(serde_json::to_vec(store).unwrap()).await?)
+        write_atomic(&self.path, &serde_json::to_vec(store).unwrap())
     }
 }
 
-fn write_atomic(path: &str, bytes: Vec<u8>) -> Result<(), Error> {
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), Error> {
     let tmp = format!("{path}.tmp");
     fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
         eprintln!("save failed: {e}");
@@ -792,7 +690,9 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
-fn couple_code(headers: &HeaderMap) -> Result<&str, Error> {
+/// The couple's id: the SHA-256 of the code in `Authorization: Bearer <code>`, in hex. Only the id
+/// is ever stored, so the data file can't be used to sign in as anyone.
+fn couple_code(headers: &HeaderMap) -> Result<String, Error> {
     let code = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -802,7 +702,7 @@ fn couple_code(headers: &HeaderMap) -> Result<&str, Error> {
     if !ok {
         return Err((StatusCode::UNAUTHORIZED, "couple code must be 16-64 letters, digits, - or _"));
     }
-    Ok(code)
+    Ok(Sha256::digest(code).iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Turns away unknown couple codes while sign-ups are closed, before any handler runs. Requests
@@ -810,7 +710,7 @@ fn couple_code(headers: &HeaderMap) -> Result<&str, Error> {
 async fn signup_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if !app.signups_open {
         if let Ok(code) = couple_code(request.headers()) {
-            if !admits(&*app.store.lock().await, code, false) {
+            if !admits(&*app.store.lock().await, &code, false) {
                 return (StatusCode::FORBIDDEN, "unknown couple code").into_response();
             }
         }
@@ -831,11 +731,9 @@ fn check_name(name: &str) -> Result<(), Error> {
 
 const FULL: &str = "this couple code already has two people";
 
-/// Everyone in the couple: whoever posted a mood (older apps) or published Signal keys.
+/// Everyone in the couple: whoever published Signal keys.
 fn members<'a>(store: &'a Store, code: &str) -> BTreeSet<&'a str> {
-    let by_mood = store.couples.get(code).into_iter().flat_map(|m| m.keys());
-    let by_keys = store.keys.get(code).into_iter().flat_map(|m| m.keys());
-    by_mood.chain(by_keys).map(String::as_str).collect()
+    store.keys.get(code).into_iter().flat_map(|m| m.keys()).map(String::as_str).collect()
 }
 
 fn is_full(store: &Store, code: &str, name: &str) -> bool {
@@ -845,14 +743,6 @@ fn is_full(store: &Store, code: &str, name: &str) -> bool {
 
 fn partner_name(store: &Store, code: &str, me: &str) -> Option<String> {
     members(store, code).into_iter().find(|n| *n != me).map(str::to_owned)
-}
-
-fn record(store: &mut Store, code: &str, entry: Mood) -> Result<(), &'static str> {
-    if is_full(store, code, &entry.from) {
-        return Err(FULL);
-    }
-    store.couples.entry(code.to_string()).or_default().insert(entry.from.clone(), entry);
-    Ok(())
 }
 
 /// Bounds on what a phone may store here: base64 keys of sane size, a capped prekey batch.
@@ -871,15 +761,10 @@ fn take_bundle(bundle: &mut KeyBundle) -> KeyBundle {
     KeyBundle { prekeys: one_time.into_iter().collect(), ..bundle.clone() }
 }
 
-fn partner<'a>(couples: &'a Couples, code: &str, me: &str) -> Option<&'a Mood> {
-    couples.get(code)?.iter().find(|(name, _)| *name != me).map(|(_, p)| p)
-}
-
 fn waiting_for(store: &Store, code: &str, me: &str) -> Vec<Photo> {
     store.photos.get(code).map_or(vec![], |l| l.iter().filter(|p| p.from != me && p.opened_at.is_none()).cloned().collect())
 }
 
-/// Marks photo `i` opened and drops all but the newest KEEP_OPENED opened records.
 /// Marks photo `i` opened and drops all but the newest KEEP_OPENED opened records. Play Mood
 /// photos still have their bytes, so they're never pruned while it's on.
 fn mark_opened(list: &mut Vec<Photo>, i: usize, at: u64) {
@@ -937,96 +822,24 @@ fn others(store: &Store, code: &str, me: &str) -> Vec<Device> {
     store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| *n != me).map(|(_, d)| d.clone()).collect())
 }
 
-/// OpenBao transit client, authenticated with the pod's Kubernetes ServiceAccount.
-struct Bao {
-    addr: String,
-    role: String,
-    key: String,
-    http: reqwest::Client,
+/// The APNs signing key (APNS_KEY: the .p8 PEM), its key id and the team id, from the environment.
+struct Apns {
+    key_id: String,
+    team_id: String,
+    key: jsonwebtoken::EncodingKey,
 }
 
-impl Bao {
-    async fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, BoxError> {
-        let data = self.transit("encrypt", json!({ "plaintext": BASE64_STANDARD.encode(plain) })).await?;
-        Ok(data["ciphertext"].as_str().ok_or("no ciphertext")?.as_bytes().to_vec())
-    }
-
-    async fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, BoxError> {
-        let data = self.transit("decrypt", json!({ "ciphertext": std::str::from_utf8(ciphertext)?.trim() })).await?;
-        Ok(BASE64_STANDARD.decode(data["plaintext"].as_str().ok_or("no plaintext")?)?)
-    }
-
-    async fn transit(&self, op: &str, body: Value) -> Result<Value, BoxError> {
-        let token = self.login().await?;
-        let res: Value = self
-            .http
-            .post(format!("{}/v1/transit/{op}/{}", self.addr, self.key))
-            .header("X-Vault-Token", token)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(res["data"].clone())
-    }
-
-    /// A KV v2 read: `path` like "secret/data/apps/x"; returns its `data` (with the keys under "data").
-    async fn read(&self, path: &str) -> Result<Value, BoxError> {
-        let token = self.login().await?;
-        let res: Value = self
-            .http
-            .get(format!("{}/v1/{path}", self.addr))
-            .header("X-Vault-Token", token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(res["data"].clone())
-    }
-
-    // shortcut: logs in before every call (short-lived token, no renewal); fine at a few writes a day,
-    // cache the token until its TTL if write volume grows.
-    async fn login(&self) -> Result<String, BoxError> {
-        let jwt = fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/token")?;
-        let login: Value = self
-            .http
-            .post(format!("{}/v1/auth/kubernetes/login", self.addr))
-            .json(&json!({ "role": self.role, "jwt": jwt }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(login["auth"]["client_token"].as_str().ok_or("login returned no token")?.to_owned())
+impl Apns {
+    fn from_env() -> Option<Apns> {
+        let (key_id, team_id, pem) = (env::var("APNS_KEY_ID").ok()?, env::var("APNS_TEAM_ID").ok()?, env::var("APNS_KEY").ok()?);
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).expect("APNS_KEY is not an EC private key in PEM");
+        Some(Apns { key_id, team_id, key })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn entry(from: &str, mood: &str) -> Mood {
-        Mood { from: from.into(), mood: mood.into(), note: String::new(), at: 0 }
-    }
-
-    #[test]
-    fn each_side_sees_the_other_and_a_third_person_is_rejected() {
-        let mut s = Store::default();
-        assert_eq!(partner(&s.couples, "code1234", "ana"), None);
-
-        record(&mut s, "code1234", entry("ana", "😊")).unwrap();
-        assert_eq!(partner(&s.couples, "code1234", "ana"), None);
-        assert_eq!(partner(&s.couples, "code1234", "ben").unwrap().mood, "😊");
-
-        record(&mut s, "code1234", entry("ben", "😴")).unwrap();
-        record(&mut s, "code1234", entry("ana", "🥰")).unwrap();
-        assert_eq!(partner(&s.couples, "code1234", "ben").unwrap().mood, "🥰");
-        assert_eq!(partner(&s.couples, "code1234", "ana").unwrap().mood, "😴");
-
-        assert!(record(&mut s, "code1234", entry("eve", "😈")).is_err());
-    }
 
     fn bundle(prekeys: u32) -> KeyBundle {
         let k = |id| SignedKey { id, key: "a2V5".into(), signature: "c2ln".into() };
@@ -1060,39 +873,30 @@ mod tests {
         h.insert(header::AUTHORIZATION, "Bearer short".parse().unwrap());
         assert!(couple_code(&h).is_err());
         h.insert(header::AUTHORIZATION, "Bearer abcdefgh-12345678".parse().unwrap());
-        assert_eq!(couple_code(&h).unwrap(), "abcdefgh-12345678");
+        let id = couple_code(&h).unwrap();
+        assert_eq!(id.len(), 64, "stored as a SHA-256 hex digest");
+        assert!(!id.contains("abcdefgh"), "the code itself is never stored");
+        assert_eq!(couple_code(&h).unwrap(), id, "the same code always maps to the same couple");
     }
 
     #[test]
     fn closed_signups_admit_only_known_codes() {
         let mut s = Store::default();
-        record(&mut s, "known-code-1234", entry("ana", "😊")).unwrap();
+        s.keys.entry("known-code-1234".into()).or_default().insert("ana".into(), bundle(0));
         assert!(admits(&s, "known-code-1234", false));
         assert!(!admits(&s, "made-up-code-5678", false));
         assert!(admits(&s, "made-up-code-5678", true));
     }
 
     #[test]
-    fn old_data_files_keep_their_moods_and_new_ones_round_trip() {
-        let mut s = Store::default();
-        record(&mut s, "code1234", entry("ana", "😊")).unwrap();
-        let couples = s.couples;
-        let old = serde_json::to_vec(&couples).unwrap();
-        assert_eq!(parse_store(&old).couples, couples);
-
-        let mut store = Store { couples, ..Store::default() };
-        store.photos.insert("code1234".into(), vec![Photo { id: "1".into(), from: "ana".into(), ..Photo::default() }]);
-        assert_eq!(parse_store(&serde_json::to_vec(&store).unwrap()), store);
-        assert_eq!(waiting_for(&store, "code1234", "ana"), vec![]);
-        assert_eq!(waiting_for(&store, "code1234", "ben").len(), 1);
-
-        // Files from before devices existed still load as a Store, not through the bare-Couples fallback.
-        let no_devices = br#"{"couples":{"c":{"ana":{"from":"ana","mood":"x","at":0}}},"photos":{}}"#;
-        assert_eq!(parse_store(no_devices).couples["c"]["ana"].mood, "x");
-
-        // Records written before opened_at existed load as unopened.
-        let old_photo = br#"{"couples":{},"photos":{"c":[{"id":"1","from":"ana","at":0}]}}"#;
-        assert_eq!(parse_store(old_photo).photos["c"][0].opened_at, None);
+    fn the_store_round_trips_and_refuses_files_that_are_not_a_store() {
+        let mut store = Store::default();
+        store.photos.insert("c".into(), vec![Photo { id: "1".into(), from: "ana".into(), ..Photo::default() }]);
+        let parsed: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(parsed, store);
+        assert_eq!(waiting_for(&store, "c", "ana"), vec![]);
+        assert_eq!(waiting_for(&store, "c", "ben").len(), 1);
+        assert!(serde_json::from_slice::<Store>(br#"{"some":"other file"}"#).is_err());
     }
 
     #[test]

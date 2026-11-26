@@ -1,7 +1,7 @@
 import XCTest
 
 /// Tom and Bella, each with their own Signal state, talking through a real Complice server.
-/// Run with COMPLICE_TEST_SERVER pointing at a server started with DEV_PLAINTEXT=1.
+/// Run with COMPLICE_TEST_SERVER pointing at a local server (see app/README.md).
 final class EndToEndTests: XCTestCase {
     private let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
 
