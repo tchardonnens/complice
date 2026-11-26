@@ -262,7 +262,7 @@ struct ConnectionNotice: View {
 
     var body: some View {
         if let problem = model.connectionProblem {
-            Label(problem, systemImage: "wifi.exclamationmark")
+            Label(problem, image: "ph.wifi-slash")
                 .foregroundStyle(.orange)
         }
     }
@@ -272,6 +272,6 @@ struct SettingsButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Button("Settings", systemImage: "gearshape.circle") { model.showSettings = true }
+        Button { model.showSettings = true } label: { Label("Settings", image: "ph.gear-six") }
     }
 }

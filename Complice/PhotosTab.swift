@@ -110,14 +110,13 @@ struct PhotosTab: View {
     private var composer: some View {
         HStack(spacing: 10) {
             Button { showLibrary = true } label: {
-                Image(systemName: "photo.circle.fill").font(.system(size: 34)).frame(width: 40, height: 40)
+                Image("ph.image").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
             }
             .accessibilityLabel("Choose from Library")
             Button { showLibrary = true } label: {
                 HStack {
-                    Image(systemName: model.playOn ? "infinity" : "eye")
+                    Image(model.playOn ? "ph.infinity" : "ph.eye")
                         .foregroundStyle(.secondary)
-                        .contentTransition(.symbolEffect(.replace))
                     Text(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
                         .foregroundStyle(.secondary)
                         .contentTransition(.opacity)
@@ -131,7 +130,7 @@ struct PhotosTab: View {
             .accessibilityLabel(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
-                    Image(systemName: "camera.circle.fill").font(.system(size: 34)).frame(width: 40, height: 40)
+                    Image("ph.camera").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
                 }
                 .accessibilityLabel("Take Photo")
             }
@@ -198,7 +197,7 @@ private struct NotificationNotice: View {
         ServiceNotice {
             VStack(spacing: 8) {
                 Label(model.notificationsDenied ? "Notifications are off" : "Know when a photo arrives",
-                      systemImage: model.notificationsDenied ? "bell.slash" : "bell.badge")
+                      image: model.notificationsDenied ? "ph.bell-slash" : "ph.bell")
                     .font(.footnote.weight(.semibold))
                 Text(model.notificationsDenied
                     ? "You won't know when \(model.partnerName) sends you a photo."
@@ -225,8 +224,7 @@ private struct PlayMoodMenu: View {
         Menu {
             Section(subtitle) { actions }
         } label: {
-            Label("Play Mood", systemImage: model.playOn ? "infinity.circle.fill" : "infinity.circle")
-                .contentTransition(.symbolEffect(.replace))
+            Label("Play Mood", image: model.playOn ? "ph.infinity-bold" : "ph.infinity")
                 .symbolEffect(.pulse, isActive: model.play.state == "requested")
         }
         .confirmationDialog("End Play Mood?", isPresented: $confirmEnd, titleVisibility: .visible) {
@@ -254,10 +252,10 @@ private struct PlayMoodMenu: View {
         case "requested" where invitedByMe:
             Button("Cancel Invitation") { Task { await model.stopPlay() } }
         case "requested":
-            Button("Join", systemImage: "checkmark.circle") { Task { await model.startPlay() } }
-            Button("Decline", systemImage: "xmark.circle") { Task { await model.stopPlay() } }
+            Button { Task { await model.startPlay() } } label: { Label("Join", image: "ph.check") }
+            Button { Task { await model.stopPlay() } } label: { Label("Decline", image: "ph.x") }
         default:
-            Button("Invite \(model.partnerName)", systemImage: "infinity.circle") { Task { await model.startPlay() } }
+            Button { Task { await model.startPlay() } } label: { Label("Invite \(model.partnerName)", image: "ph.infinity") }
         }
     }
 }
@@ -310,9 +308,7 @@ private struct PhotoTile: View {
                     .transition(.opacity)
             } else {
                 VStack(spacing: 8) {
-                    Image(systemName: icon)
-                        .font(.system(size: 52, weight: .light))
-                        .contentTransition(.symbolEffect(.replace))
+                    Image(icon).resizable().frame(width: 52, height: 52)
                     Text(caption).font(.footnote.weight(.medium))
                 }
                 .opacity(!mine && !canOpen ? 0.4 : 1)
@@ -323,15 +319,15 @@ private struct PhotoTile: View {
         .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: tileRadius, style: .continuous).strokeBorder(Color.primary, lineWidth: 1) }
         .overlay(alignment: .topLeading) {
-            if isPlay { badge(Image(systemName: "infinity")) }
+            if isPlay { badge(Image("ph.infinity").resizable().frame(width: 14, height: 14)) }
         }
         .overlay(alignment: .bottomTrailing) { badge(meta) }
         .contentShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
     }
 
     private var icon: String {
-        if mine { return photo.openedAt == nil ? "paperplane.circle" : "checkmark.circle" }
-        return canOpen ? "eye.circle" : "eye.slash.circle"
+        if mine { return photo.openedAt == nil ? "ph.paper-plane-tilt-light" : "ph.checks-light" }
+        return canOpen ? "ph.eye-light" : "ph.eye-slash-light"
     }
 
     private var caption: String {
@@ -349,12 +345,7 @@ private struct PhotoTile: View {
         HStack(spacing: 3) {
             Text(photo.at, format: .dateTime.hour().minute())
             if mine {
-                ZStack(alignment: .leading) {
-                    Image(systemName: "checkmark")
-                    if photo.openedAt != nil { Image(systemName: "checkmark").offset(x: 4) }
-                }
-                .font(.system(size: 9, weight: .bold))
-                .frame(width: 14, alignment: .leading)
+                Image(photo.openedAt == nil ? "ph.check" : "ph.checks").resizable().frame(width: 13, height: 13)
             }
         }
         .font(.caption2.monospacedDigit())
@@ -378,15 +369,15 @@ private struct PhotoTile: View {
         Group {
             switch (mine, photo.save ?? "none") {
             case (false, "none"):
-                Button("Ask to Save", systemImage: "arrow.down.circle") { Task { await model.requestSave(photo) } }
+                Button { Task { await model.requestSave(photo) } } label: { Label("Ask to Save", image: "ph.download-simple") }
                     .buttonStyle(.bordered)
             case (false, "requested"):
-                Label("Save requested", systemImage: "hourglass.circle").foregroundStyle(.secondary)
+                Label("Save requested", image: "ph.hourglass").foregroundStyle(.secondary)
             case (false, "approved"):
-                Button("Save to Photos", systemImage: "arrow.down.circle.fill") { Task { await model.saveToPhotos(photo) } }
+                Button { Task { await model.saveToPhotos(photo) } } label: { Label("Save to Photos", image: "ph.download-simple") }
                     .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground)) // white label would vanish on a white (dark mode) button
             case (false, "denied"):
-                Label("\(photo.from) would rather you didn't save it", systemImage: "hand.raised.circle").foregroundStyle(.secondary)
+                Label("\(photo.from) would rather you didn't save it", image: "ph.hand").foregroundStyle(.secondary)
             case (true, "requested"):
                 HStack {
                     Text("\(model.partnerName) asks to save it").font(.footnote.weight(.semibold))
@@ -396,9 +387,9 @@ private struct PhotoTile: View {
                         .buttonStyle(.bordered)
                 }
             case (true, "approved"):
-                Label("\(model.partnerName) can save it", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                Label("\(model.partnerName) can save it", image: "ph.check").foregroundStyle(.secondary)
             case (true, "denied"):
-                Label("You declined saving", systemImage: "hand.raised.circle").foregroundStyle(.secondary)
+                Label("You declined saving", image: "ph.hand").foregroundStyle(.secondary)
             default:
                 EmptyView()
             }
@@ -513,9 +504,8 @@ private struct ViewOnce: View {
             HStack {
                 Text("From \(from)").font(.headline).foregroundStyle(.white)
                 Spacer()
-                Button("Close", systemImage: "xmark", action: close)
+                Button(action: close) { Label("Close", image: "ph.x") }
                     .labelStyle(.iconOnly)
-                    .font(.title3.bold())
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.circle)
                     .tint(.white)

@@ -35,10 +35,10 @@ struct MainView: View {
     var body: some View {
         TabView(selection: $tab) {
             MoodTab()
-                .tabItem { Label("Mood", systemImage: "heart.circle") }
+                .tabItem { Label("Mood", image: "ph.heart") }
                 .tag(0)
             PhotosTab()
-                .tabItem { Label("Photos", systemImage: "photo.circle") }
+                .tabItem { Label("Photos", image: "ph.images") }
                 .badge(model.unopened)
                 .tag(1)
         }

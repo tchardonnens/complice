@@ -24,8 +24,9 @@ struct OnboardingView: View {
             Form {
                 Section {
                     VStack(spacing: 12) {
-                        Image(systemName: "heart.circle.fill")
-                            .font(.system(size: heroSize))
+                        Image("ph.heart-fill")
+                            .resizable()
+                            .frame(width: heroSize, height: heroSize)
                             .foregroundStyle(.tint)
                             .accessibilityHidden(true)
                         Text("Welcome to Complice").font(.title.bold())
@@ -133,9 +134,9 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("Safety Number") {
                             if model.security?.identityChanged == true {
-                                Label("Changed", systemImage: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                                Label("Changed", image: "ph.shield-warning-fill").foregroundStyle(.orange)
                             } else if model.security?.verified == true {
-                                Label("Verified", systemImage: "checkmark.shield.fill").foregroundStyle(.green)
+                                Label("Verified", image: "ph.shield-check-fill").foregroundStyle(.green)
                             }
                         }
                     }
@@ -217,7 +218,7 @@ struct SafetyNumberView: View {
                 Section {
                     Button("Accept New Safety Number", role: .destructive) { confirmAccept = true }
                 } header: {
-                    Label("\(model.partnerName)'s safety number changed", systemImage: "exclamationmark.shield")
+                    Label("\(model.partnerName)'s safety number changed", image: "ph.shield-warning")
                 } footer: {
                     Text("This happens when \(model.partnerName) reinstalls Complice or gets a new phone. Compare the new number with theirs before accepting. Until then, nothing is sent or received.")
                 }
@@ -247,7 +248,7 @@ struct IdentityChangedNotice: View {
     var body: some View {
         if model.security?.identityChanged == true {
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange).font(.title3)
+                Image("ph.shield-warning-fill").foregroundStyle(.orange)
                 Text("\(model.partnerName)'s safety number changed. Nothing is sent until you review it.")
                     .font(.footnote)
                 Spacer(minLength: 0)

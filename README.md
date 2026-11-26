@@ -54,6 +54,9 @@ xcodegen generate && open Complice.xcodeproj
 tools/testflight.sh                      # archive and upload to TestFlight
 ```
 
+Icons are [Phosphor](https://phosphoricons.com) (MIT), copied as 24pt vectors into `Complice/Assets.xcassets/Phosphor`
+and used as `Image("ph.<name>")`. To add one, put its name in `tools/phosphor-icons.sh` and run it.
+
 libsignal is pinned to one release in two places that must match: the `LibSignalClient` package in `project.yml`
 and the prebuilt `LibSignalFfi` binary (URL and checksum) in `Packages/LibSignalFfi/Package.swift`.
 

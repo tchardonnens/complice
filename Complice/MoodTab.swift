@@ -26,7 +26,7 @@ struct MoodTab: View {
                     } else {
                         ContentUnavailableView(
                             "No Mood Yet",
-                            systemImage: "heart",
+                            image: "ph.heart",
                             description: Text("When your partner shares how they feel, it shows up here.")
                         )
                     }
@@ -52,9 +52,7 @@ struct MoodTab: View {
                             .padding(.vertical, 6)
                     }
                     .focused($focused)
-                    Button("Share", systemImage: "arrow.up.circle.fill") {
-                        Task { await send(emoji) }
-                    }
+                    Button { Task { await send(emoji) } } label: { Label("Share", image: "ph.paper-plane-tilt") }
                     .disabled(emoji.isEmpty)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
                         ForEach(moodOptions, id: \.emoji) { option in
