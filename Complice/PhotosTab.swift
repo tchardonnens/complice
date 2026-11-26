@@ -165,7 +165,7 @@ struct PhotosTab: View {
                 .focused($typing)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary, lineWidth: 1))
+                .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 20, style: .continuous))
             if !trimmedDraft.isEmpty {
                 Button { send() } label: {
                     Image("ph.paper-plane-tilt").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
@@ -202,7 +202,7 @@ struct PhotosTab: View {
     }
 }
 
-/// A text message: mine filled black (white in dark mode), theirs outlined, like the photo squares.
+/// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
 private struct MessageBubble: View {
     let message: ChatMessage
     let mine: Bool
@@ -214,8 +214,7 @@ private struct MessageBubble: View {
                 .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(mine ? Color.primary : Color(.systemBackground), in: shape)
-                .overlay { shape.strokeBorder(Color.primary, lineWidth: 1) }
+                .background(mine ? Color.primary : Color(.secondarySystemBackground), in: shape)
                 .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
                     Text(message.at, format: .dateTime.hour().minute())
@@ -344,7 +343,7 @@ private struct PlayMoodMenu: View {
 private let tileSide: CGFloat = 260
 private let tileRadius: CGFloat = 28
 
-/// One photo as a big square: mine filled black (white in dark mode), theirs outlined. While Play
+/// One photo as a big square: mine filled black (white in dark mode), theirs gray. While Play
 /// Mood is on, a Play Mood photo I've opened shows its preview, so it can be seen at a glance.
 private struct PhotoTile: View {
     @Environment(AppModel.self) private var model
@@ -382,7 +381,7 @@ private struct PhotoTile: View {
 
     private var square: some View {
         ZStack {
-            if mine { Color.primary } else { Color(.systemBackground) }
+            if mine { Color.primary } else { Color(.secondarySystemBackground) }
             if let preview, previewable {
                 CaptureProof(image: preview, fill: true)
                     .transition(.opacity)
@@ -397,7 +396,6 @@ private struct PhotoTile: View {
         .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
         .frame(width: tileSide, height: tileSide)
         .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: tileRadius, style: .continuous).strokeBorder(Color.primary, lineWidth: 1) }
         .overlay(alignment: .topLeading) {
             if isPlay { badge(Image("ph.infinity").resizable().frame(width: 14, height: 14)) }
         }
