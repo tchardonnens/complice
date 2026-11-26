@@ -19,6 +19,7 @@ final class SeedPartner: XCTestCase {
             UIColor.systemIndigo.setFill(); c.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
         }
         try await SecureChannel.sendPhoto(photo)
+        try await SecureChannel.sendMessage(ChatMessage(from: "Bella", text: "Coffee after work? ☕️", at: .now))
     }
 }
 private func XCTSkipUnless(_ value: String?, _ message: String) throws -> String {

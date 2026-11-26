@@ -32,6 +32,21 @@ final class EndToEndTests: XCTestCase {
         let again = try await SecureChannel.receive()
         XCTAssertFalse(again, "a second fetch finds nothing new")
 
+        // Messages both ways land in both phones' conversation, in order, each once.
+        let hi = ChatMessage(from: "Bella", text: "hi Tom", at: .now)
+        try await SecureChannel.sendMessage(hi)
+        be("Tom")
+        try await SecureChannel.receive()
+        try await SecureChannel.sendMessage(ChatMessage(from: "Tom", text: "hi Bella", at: .now, play: true))
+        XCTAssertEqual(try SecureChannel.status().messages.map(\.text), ["hi Tom", "hi Bella"])
+        be("Bella")
+        try await SecureChannel.receive()
+        XCTAssertEqual(try SecureChannel.status().messages.map(\.text), ["hi Tom", "hi Bella"])
+        XCTAssertEqual(try SecureChannel.status().messages.first?.id, hi.id)
+        XCTAssertNotNil(try SecureChannel.status().messages.first?.seenAt, "my own copy starts vanishing when sent")
+        XCTAssertNil(try SecureChannel.status().messages.last?.seenAt, "a received message waits until it's shown")
+        XCTAssertEqual(try SecureChannel.status().messages.last?.play, true, "the Play Mood flag travels with it")
+
         // A photo, Bella to Tom: key through the ratchet first, then the sealed bytes.
         let jpeg = Data((0..<5000).map { UInt8($0 % 251) })
         let (sealed, key) = try PhotoCrypto.seal(jpeg)

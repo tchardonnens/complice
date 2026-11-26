@@ -140,6 +140,9 @@ struct Envelope {
 struct NewEnvelope {
     kind: u8,
     body: String,
+    /// A chat message: the partner gets a content-free push saying one arrived.
+    #[serde(default)]
+    message: bool,
 }
 
 #[derive(Deserialize)]
@@ -509,9 +512,12 @@ async fn send_envelope(State(app): State<Arc<App>>, headers: HeaderMap, Query(Se
         return Err((StatusCode::INSUFFICIENT_STORAGE, "your partner's inbox is full"));
     }
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    queue.push(Envelope { id, from, at: now(), kind: e.kind, body: e.body });
+    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body });
     app.save(&store).await?;
     app.changed(code);
+    if e.message {
+        app.notify(code, others(&store, code, &from), format!("💬 {from} sent you a message"));
+    }
     Ok(StatusCode::CREATED)
 }
 

@@ -27,6 +27,8 @@ struct CryptoState: Codable {
     /// Photo id -> AES-256-GCM key, received through the ratchet.
     var photoKeys: [String: Data] = [:]
     var partnerMood: Mood?
+    /// Both directions, oldest first. Optional so state saved before messages existed still decodes.
+    var messages: [ChatMessage]?
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
     static func generate() throws -> CryptoState {
@@ -57,6 +59,23 @@ struct CryptoState: Codable {
             preKeys[id] = try PreKeyRecord(id: id, privateKey: key).serialize()
             return OneTimeKey(id: id, key: key.publicKey.serialize().base64EncodedString())
         }
+    }
+
+    /// Keeps the newest 2,000; a duplicate id (a retried delivery) is ignored.
+    mutating func addMessage(_ message: ChatMessage) {
+        var all = messages ?? []
+        guard !all.contains(where: { $0.id == message.id }) else { return }
+        all.append(message)
+        all.sort { $0.at < $1.at }
+        messages = Array(all.suffix(2000))
+    }
+
+    /// Stamps newly shown messages, then deletes the ones that have vanished.
+    mutating func updateMessages(seen: Set<String>, playOn: Bool, now: Date) {
+        guard var all = messages else { return }
+        for i in all.indices where all[i].seenAt == nil && seen.contains(all[i].id) { all[i].seenAt = now }
+        all.removeAll { hasVanished(seenAt: $0.seenAt, play: $0.play, playOn: playOn, now: now) }
+        messages = all
     }
 
     mutating func markProcessed(_ id: String) {

@@ -5,8 +5,8 @@
 set -e
 cd "$(dirname "$0")/.."
 ICONS="bell bell-slash camera check checks download-simple eye eye-slash gear-six hand heart heart-fill
-hourglass image images infinity infinity-bold paper-plane-tilt shield-check-fill shield-warning
-shield-warning-fill wifi-slash x checks-light eye-light eye-slash-light paper-plane-tilt-light"
+hourglass image infinity infinity-bold paper-plane-tilt shield-check-fill shield-warning
+shield-warning-fill wifi-slash x chat-circle copy checks-light eye-light eye-slash-light paper-plane-tilt-light"
 SRC=$(mktemp -d)
 git -c advice.detachedHead=false clone -q --depth 1 --branch 2.1.0 https://github.com/phosphor-icons/swift "$SRC"
 OUT=Complice/Assets.xcassets/Phosphor

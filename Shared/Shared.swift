@@ -12,6 +12,28 @@ struct Mood: Codable, Equatable {
     let at: Date
 }
 
+/// A text message. It exists only on the two phones; the server relays it as Signal ciphertext.
+struct ChatMessage: Codable, Equatable, Identifiable {
+    var id = UUID().uuidString
+    let from: String
+    let text: String
+    let at: Date
+    /// Sent during Play Mood: it stays until Play Mood ends.
+    var play = false
+    /// When this phone first showed it (my own: when I sent it). Never sent to the partner.
+    var seenAt: Date? = nil
+}
+
+/// How long a message or photo lasts once it's been seen.
+let vanishAfter: TimeInterval = 30
+
+/// The one disappearing rule, for messages and photos: gone `vanishAfter` seconds after being seen,
+/// except Play Mood ones, which stay while Play Mood is on and go as soon as it ends.
+func hasVanished(seenAt: Date?, play: Bool, playOn: Bool, now: Date) -> Bool {
+    guard let seenAt, !(play && playOn) else { return false }
+    return now.timeIntervalSince(seenAt) >= vanishAfter
+}
+
 let moodOptions: [(emoji: String, label: String)] = [
     ("❤️", "Love you"), ("🥰", "Miss you"), ("🤗", "Hug me"), ("😊", "Happy"),
     ("😴", "Tired"), ("😢", "Sad"), ("😤", "Grumpy"), ("🤒", "Sick"),
@@ -137,12 +159,12 @@ enum API {
         return try decoder.decode(Count.self, from: try await call("keys/count")).prekeys
     }
 
-    static func sendEnvelope(kind: UInt8, body: String) async throws {
-        struct New: Encodable { let kind: UInt8; let body: String }
+    static func sendEnvelope(kind: UInt8, body: String, message: Bool) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool }
         var req = try request(url("inbox", from: true))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body))
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message))
         _ = try await fetch(req)
     }
 

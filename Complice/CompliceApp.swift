@@ -43,7 +43,7 @@ struct MainView: View {
                 .tabItem { Label("Mood", image: "ph.heart") }
                 .tag(0)
             PhotosTab()
-                .tabItem { Label("Photos", image: "ph.images") }
+                .tabItem { Label("Chat", image: "ph.chat-circle") }
                 .badge(model.unopened)
                 .tag(1)
         }

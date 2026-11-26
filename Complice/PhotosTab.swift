@@ -1,8 +1,8 @@
 import PhotosUI
 import SwiftUI
 
-/// The photos between the two of you as big black-and-white squares: theirs on the left, yours on
-/// the right, grouped by day, with Play Mood in the top-right menu and a composer bar at the bottom.
+/// The conversation: messages as bubbles and photos as big black-and-white squares, theirs on the
+/// left, yours on the right, grouped by day, with Play Mood in the top-right menu.
 struct PhotosTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -10,6 +10,37 @@ struct PhotosTab: View {
     @State private var showCamera = false
     @State private var picked: PhotosPickerItem?
     @State private var viewing: Viewing?
+    @State private var draft = ""
+    /// Advances every second, so seen messages and opened photos disappear on time.
+    @State private var now = Date.now
+    @FocusState private var typing: Bool
+
+    /// Photos come from the server, messages from this phone; both show in one timeline.
+    enum Entry: Identifiable {
+        case photo(PhotoInfo)
+        case message(ChatMessage)
+
+        var id: String {
+            switch self {
+            case .photo(let photo): "photo-" + photo.id
+            case .message(let message): "message-" + message.id
+            }
+        }
+
+        var at: Date {
+            switch self {
+            case .photo(let photo): photo.at
+            case .message(let message): message.at
+            }
+        }
+    }
+
+    private var entries: [Entry] {
+        let photos = model.thread.filter {
+            !hasVanished(seenAt: $0.openedAt, play: $0.play == true, playOn: model.playOn, now: now)
+        }
+        return (photos.map(Entry.photo) + model.messages.map(Entry.message)).sorted { $0.at < $1.at }
+    }
 
     struct Viewing: Identifiable {
         let id = UUID()
@@ -30,20 +61,29 @@ struct PhotosTab: View {
                         if model.canAskForNotifications || model.notificationsDenied {
                             NotificationNotice()
                         }
-                        if model.thread.isEmpty && model.uploads.isEmpty {
+                        let entries = entries
+                        if entries.isEmpty && model.uploads.isEmpty {
                             ServiceNotice {
-                                Text("No photos yet. Photos you send can be viewed once, then they're gone.")
+                                Text("Nothing here yet. Messages and photos vanish 30 seconds after they're seen; in Play Mood they stay until it ends.")
                             }
                             .padding(.top, 40)
                         }
-                        ForEach(Array(model.thread.enumerated()), id: \.element.id) { index, photo in
-                            let previous = index > 0 ? model.thread[index - 1] : nil
-                            if previous.map({ !Calendar.current.isDate($0.at, inSameDayAs: photo.at) }) ?? true {
-                                DaySeparator(date: photo.at)
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            let previous = index > 0 ? entries[index - 1] : nil
+                            if previous.map({ !Calendar.current.isDate($0.at, inSameDayAs: entry.at) }) ?? true {
+                                DaySeparator(date: entry.at)
                             }
-                            PhotoTile(photo: photo, mine: photo.from == model.me) { await open(photo) }
-                                .id(photo.id)
-                                .transition(tileTransition(mine: photo.from == model.me))
+                            switch entry {
+                            case .photo(let photo):
+                                PhotoTile(photo: photo, mine: photo.from == model.me) { await open(photo) }
+                                    .id(entry.id)
+                                    .transition(tileTransition(mine: photo.from == model.me))
+                            case .message(let message):
+                                MessageBubble(message: message, mine: message.from == model.me)
+                                    .id(entry.id)
+                                    .onAppear { model.saw(message) }
+                                    .transition(tileTransition(mine: message.from == model.me))
+                            }
                         }
                         ForEach(model.uploads) { upload in
                             UploadTile(upload: upload)
@@ -63,6 +103,13 @@ struct PhotosTab: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .task {
+                while !Task.isCancelled {
+                    now = .now
+                    model.tickMessages()
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { SettingsButton() }
@@ -97,7 +144,7 @@ struct PhotosTab: View {
     }
 
     private var lastID: AnyHashable? {
-        model.uploads.last.map { AnyHashable($0.id) } ?? model.thread.last.map { AnyHashable($0.id) }
+        model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
     }
 
     private func tileTransition(mine: Bool) -> AnyTransition {
@@ -113,22 +160,19 @@ struct PhotosTab: View {
                 Image("ph.image").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
             }
             .accessibilityLabel("Choose from Library")
-            Button { showLibrary = true } label: {
-                HStack {
-                    Image(model.playOn ? "ph.infinity" : "ph.eye")
-                        .foregroundStyle(.secondary)
-                    Text(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.opacity)
-                    Spacer(minLength: 0)
-                }
+            TextField("Message", text: $draft, axis: .vertical)
+                .lineLimit(1...5)
+                .focused($typing)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .overlay(Capsule().strokeBorder(Color.primary, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary, lineWidth: 1))
+            if !trimmedDraft.isEmpty {
+                Button { send() } label: {
+                    Image("ph.paper-plane-tilt").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
+                }
+                .accessibilityLabel("Send")
+                .transition(.scale.combined(with: .opacity))
+            } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
                     Image("ph.camera").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
                 }
@@ -138,7 +182,16 @@ struct PhotosTab: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(.bar)
-        .animation(AppModel.motion, value: model.playOn)
+        .animation(AppModel.motion, value: trimmedDraft.isEmpty)
+    }
+
+    private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func send() {
+        let text = trimmedDraft
+        guard !text.isEmpty else { return }
+        draft = ""
+        Task { if !(await model.sendMessage(text)) && draft.isEmpty { draft = text } }
     }
 
     private func open(_ photo: PhotoInfo) async {
@@ -147,6 +200,33 @@ struct PhotosTab: View {
             viewing = Viewing(image: image, from: photo.from, replayable: replayable)
         }
     }
+}
+
+/// A text message: mine filled black (white in dark mode), theirs outlined, like the photo squares.
+private struct MessageBubble: View {
+    let message: ChatMessage
+    let mine: Bool
+
+    var body: some View {
+        HStack {
+            if mine { Spacer(minLength: 60) }
+            Text(message.text)
+                .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(mine ? Color.primary : Color(.systemBackground), in: shape)
+                .overlay { shape.strokeBorder(Color.primary, lineWidth: 1) }
+                .contextMenu {
+                    Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                    Text(message.at, format: .dateTime.hour().minute())
+                }
+                .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
+            if !mine { Spacer(minLength: 60) }
+        }
+        .padding(.top, 6)
+    }
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }
 }
 
 /// Centered system notices between messages, like a chat app's service messages.
@@ -196,12 +276,12 @@ private struct NotificationNotice: View {
     var body: some View {
         ServiceNotice {
             VStack(spacing: 8) {
-                Label(model.notificationsDenied ? "Notifications are off" : "Know when a photo arrives",
+                Label(model.notificationsDenied ? "Notifications are off" : "Know when something arrives",
                       image: model.notificationsDenied ? "ph.bell-slash" : "ph.bell")
                     .font(.footnote.weight(.semibold))
                 Text(model.notificationsDenied
-                    ? "You won't know when \(model.partnerName) sends you a photo."
-                    : "Get notified when \(model.partnerName) sends a photo or opens yours.")
+                    ? "You won't know when \(model.partnerName) writes or sends you a photo."
+                    : "Get notified when \(model.partnerName) writes, sends a photo or opens yours.")
                     .foregroundStyle(.secondary)
                 if model.notificationsDenied {
                     Button("Open Settings") { openURL(URL(string: UIApplication.openNotificationSettingsURLString)!) }
@@ -230,7 +310,7 @@ private struct PlayMoodMenu: View {
         .confirmationDialog("End Play Mood?", isPresented: $confirmEnd, titleVisibility: .visible) {
             Button("End Play Mood", role: .destructive) { Task { await model.stopPlay() } }
         } message: {
-            Text("Photos already opened will be deleted. Unopened ones can still be viewed once.")
+            Text("Messages and opened photos from Play Mood will vanish. Unopened photos can still be viewed once.")
         }
     }
 
@@ -238,10 +318,10 @@ private struct PlayMoodMenu: View {
 
     private var subtitle: String {
         switch model.play.state {
-        case "on": "Play Mood is on: photos can be viewed again and saved if allowed"
+        case "on": "Play Mood is on: nothing vanishes until it ends, photos can be viewed again"
         case "requested" where invitedByMe: "Waiting for \(model.partnerName) to join…"
         case "requested": "\(model.play.by ?? model.partnerName) invites you to Play Mood"
-        default: "Play Mood: view photos again and again, when you both agree"
+        default: "Play Mood: keep messages and photos until it ends, when you both agree"
         }
     }
 
@@ -492,6 +572,7 @@ private struct ViewOnce: View {
     let from: String
     let replayable: Bool
     let close: () -> Void
+    @State private var opened = Date.now
 
     var body: some View {
         ZStack {
@@ -514,13 +595,24 @@ private struct ViewOnce: View {
             .background(.linearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
         }
         .overlay(alignment: .bottom) {
-            Text(replayable ? "Play Mood: you can view it again." : "Gone once you close it.")
-                .font(.footnote)
+            Group {
+                if replayable {
+                    Text("Play Mood: you can view it again.")
+                } else {
+                    Text("Gone in \(Text(timerInterval: opened...opened.addingTimeInterval(vanishAfter), countsDown: true))")
+                }
+            }
+                .font(.footnote.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.7))
                 .padding()
         }
         .contentShape(.rect)
         .onTapGesture(perform: close)
         .statusBarHidden()
+        .task {
+            guard !replayable else { return }
+            try? await Task.sleep(for: .seconds(vanishAfter))
+            close()
+        }
     }
 }

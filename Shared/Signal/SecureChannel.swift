@@ -7,6 +7,7 @@ enum Payload: Codable {
     case mood(Mood)
     /// The AES-256-GCM key of a photo the server stores encrypted under `id`.
     case photoKey(id: String, key: Data)
+    case message(ChatMessage)
 }
 
 enum ChannelError: LocalizedError {
@@ -97,7 +98,9 @@ enum SecureChannel {
             let message = try signalEncrypt(message: plaintext, for: partner, localAddress: me, sessionStore: store, identityStore: store, context: context)
             return (message.messageType.rawValue, message.serialize())
         }
-        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString())
+        var isMessage = false
+        if case .message = payload { isMessage = true }
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: isMessage)
     }
 
     /// Fetches the partner's bundle (using up one of their one-time prekeys) and runs PQXDH.
@@ -192,6 +195,7 @@ enum SecureChannel {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
+        case .message(let message): state.addMessage(message)
         }
     }
 
@@ -202,10 +206,11 @@ enum SecureChannel {
         var verified: Bool
         var identityChanged: Bool
         var partnerMood: Mood?
+        var messages: [ChatMessage]
     }
 
     static func status() throws -> Status {
-        try withState { Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil, partnerMood: $0.state.partnerMood) }
+        try withState { Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil, partnerMood: $0.state.partnerMood, messages: $0.state.messages ?? []) }
     }
 
     /// The 60-digit safety number both phones show; equal digits mean no one is in the middle.
@@ -231,6 +236,24 @@ enum SecureChannel {
             store.state.pendingIdentity = nil
             store.state.session = nil
             store.state.verified = false
+        }
+    }
+
+    // MARK: Messages
+
+    /// Sends through the ratchet, then keeps my copy: the server never stores the conversation.
+    static func sendMessage(_ message: ChatMessage) async throws {
+        try await send(.message(message))
+        var mine = message
+        mine.seenAt = .now // my copy starts vanishing at once
+        try withState { $0.state.addMessage(mine) }
+    }
+
+    /// Marks `seen` as shown on screen and deletes vanished messages; returns what's left.
+    static func updateMessages(seen: Set<String>, playOn: Bool) throws -> [ChatMessage] {
+        try withState { store in
+            store.state.updateMessages(seen: seen, playOn: playOn, now: .now)
+            return store.state.messages ?? []
         }
     }
 

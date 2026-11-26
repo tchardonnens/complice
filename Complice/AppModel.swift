@@ -12,6 +12,8 @@ final class AppModel {
     var security: SecureChannel.Status?
     /// Every photo between the two of you, oldest first.
     var thread: [PhotoInfo] = []
+    /// Text messages both ways, oldest first, kept on this phone only.
+    var messages: [ChatMessage] = []
     var play = PlayState()
     var connectionProblem: String?
     var alert: String?
@@ -52,6 +54,7 @@ final class AppModel {
             try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
             withAnimation(Self.motion) {
                 partner = newSecurity.partnerMood
+                messages = newSecurity.messages
                 security = newSecurity
                 if inFlight == 0 {
                     thread = newThread
@@ -206,6 +209,38 @@ final class AppModel {
             alert = describe(error)
             return false
         }
+    }
+
+    /// Shows the message at once; takes it back and keeps the text in the field if sending fails.
+    func sendMessage(_ text: String) async -> Bool {
+        let pending = ChatMessage(from: me, text: text, at: .now, play: playOn)
+        withAnimation(Self.motion) { messages.append(pending) }
+        do {
+            try await SecureChannel.sendMessage(pending) // same id: the next tick swaps in the stored copy
+            sentCount += 1
+            return true
+        } catch {
+            withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
+            alert = describe(error)
+            return false
+        }
+    }
+
+    /// Messages shown on screen since the last tick; they start vanishing from then.
+    private var newlySeen: Set<String> = []
+
+    func saw(_ message: ChatMessage) {
+        if message.seenAt == nil { newlySeen.insert(message.id) }
+    }
+
+    /// Runs every second while the conversation is on screen: stamps what was seen, drops what vanished.
+    func tickMessages() {
+        let seen = newlySeen
+        newlySeen = []
+        guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn), kept != messages else { return }
+        // Keep an optimistic message that's still sending; it isn't stored yet.
+        let sending = messages.filter { message in message.from == me && !kept.contains { $0.id == message.id } }
+        withAnimation(Self.motion) { messages = kept + sending }
     }
 
     /// A "Sending…" bubble with a thumbnail appears at once and gives way to the real photo.
