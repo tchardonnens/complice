@@ -100,6 +100,15 @@ func moodLabel(_ emoji: String) -> String {
     moodOptions.first { $0.emoji == emoji }?.label ?? ""
 }
 
+/// The last emoji typed in `text`, or "" if there is none. Plain digits and # count as emoji in
+/// Unicode, so a single scalar must render as emoji by default; ❤️ and 👍🏽 carry a second scalar.
+func lastEmoji(_ text: String) -> String {
+    text.last { char in
+        char.unicodeScalars.contains { $0.properties.isEmojiPresentation }
+            || (char.unicodeScalars.count > 1 && char.unicodeScalars.first?.properties.isEmoji == true)
+    }.map(String.init) ?? ""
+}
+
 enum API {
     struct Failure: LocalizedError {
         let errorDescription: String?

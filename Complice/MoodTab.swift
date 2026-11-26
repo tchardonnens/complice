@@ -4,6 +4,9 @@ struct MoodTab: View {
     @Environment(AppModel.self) private var model
     @AppStorage("myMood", store: sharedDefaults) private var myMood = ""
     @State private var note = ""
+    @State private var emoji = ""
+    @FocusState private var focused: Bool
+    @ScaledMetric(relativeTo: .title) private var emojiFieldSize = 34
 
     var body: some View {
         NavigationStack {
@@ -32,8 +35,27 @@ struct MoodTab: View {
                 }
 
                 Section {
-                    TextField("Add a note (optional)", text: $note, axis: .vertical)
-                        .lineLimit(1...3)
+                    HStack(alignment: .top, spacing: 10) {
+                        TextField("🙂", text: $emoji)
+                            .font(.system(size: emojiFieldSize))
+                            .multilineTextAlignment(.center)
+                            .frame(width: 56, height: 56)
+                            .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 12))
+                            .onChange(of: emoji) { _, typed in
+                                let kept = lastEmoji(typed)
+                                if kept != typed { emoji = kept }
+                            }
+                            .accessibilityLabel("Emoji")
+                            .accessibilityHint("Type any emoji, from the emoji keyboard")
+                        TextField("Write anything (optional)", text: $note, axis: .vertical)
+                            .lineLimit(1...8)
+                            .padding(.vertical, 6)
+                    }
+                    .focused($focused)
+                    Button("Share", systemImage: "arrow.up.circle.fill") {
+                        Task { await send(emoji) }
+                    }
+                    .disabled(emoji.isEmpty)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
                         ForEach(moodOptions, id: \.emoji) { option in
                             MoodButton(option: option, isCurrent: option.emoji == myMood) {
@@ -45,7 +67,7 @@ struct MoodTab: View {
                 } header: {
                     Text("How Are You Feeling?")
                 } footer: {
-                    Text("Tap a mood to share it. Your partner sees it here and on their widget.")
+                    Text("Pick any emoji and write what you like, or tap a mood to share it at once. Your partner sees it here and on their widget.")
                 }
             }
             .navigationTitle("Mood")
@@ -58,6 +80,8 @@ struct MoodTab: View {
     private func send(_ emoji: String) async {
         if await model.sendMood(emoji, note: note.trimmingCharacters(in: .whitespacesAndNewlines)) {
             note = ""
+            self.emoji = ""
+            focused = false
         }
     }
 }
@@ -72,9 +96,13 @@ private struct PartnerMood: View {
                 .font(.system(size: emojiSize))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(moodLabel(mood.mood).isEmpty ? mood.mood : moodLabel(mood.mood))
-                    .font(.title2.bold())
-                if !mood.note.isEmpty {
+                // A custom emoji has no label: the note, if any, becomes the title.
+                let label = moodLabel(mood.mood)
+                if !label.isEmpty || !mood.note.isEmpty {
+                    Text(label.isEmpty ? mood.note : label)
+                        .font(.title2.bold())
+                }
+                if !label.isEmpty && !mood.note.isEmpty {
                     Text(mood.note)
                         .font(.body)
                         .foregroundStyle(.secondary)
