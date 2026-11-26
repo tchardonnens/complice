@@ -1,0 +1,39 @@
+# Complice server
+
+Rust (axum) relay for the Complice app: key directory, encrypted message queues, sealed photos,
+Play Mood state, push notifications. State is one JSON file plus a folder of photos.
+
+```sh
+cd server
+DEV_PLAINTEXT=1 cargo run   # local, unencrypted at rest
+cargo test
+```
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BIND` | `0.0.0.0:8080` | Listen address. |
+| `DATA` | `complice.json` | The data file. |
+| `PHOTOS` | `photos` | Folder for sealed photos. |
+| `BAO_ADDR` | none | OpenBao address. Required unless `DEV_PLAINTEXT=1`: the data file is encrypted with OpenBao transit. |
+| `BAO_ROLE`, `BAO_TRANSIT_KEY` | `complice` | OpenBao Kubernetes auth role and transit key. |
+| `DEV_PLAINTEXT` | unset | `1` stores data unencrypted, for local development only. |
+| `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic; the APNs key is read from OpenBao. |
+| `SIGNUPS` | `open` | `closed` answers only couple codes already on the server. |
+
+Production runs with `SIGNUPS=closed`, so nobody can make up a code to store files on the public server.
+To let a new couple join, set `SIGNUPS=open` until both phones have connected, then close it again.
+
+## Deploy
+
+Production runs on k3s at https://complice.thomascdnns.com, behind Cloudflare. Build the image on the Mac,
+load it into k3s, then pin the tag in `k8s-cluster/apps/complice.yaml`; Flux rolls it out.
+
+```sh
+T=sha-$(git log -1 --format=%h -- .)
+docker buildx build --platform linux/amd64 --load -t ghcr.io/tchardonnens/complice-server:$T .
+docker save ghcr.io/tchardonnens/complice-server:$T | ssh vps sudo k3s ctr images import -
+```
+
+OpenBao setup (transit key, policy, role, APNs key) is in `k8s-cluster/openbao/README-bootstrap.md`.

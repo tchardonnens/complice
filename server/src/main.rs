@@ -1,4 +1,4 @@
-//! Complice: each person posts their current mood and view-once photos for their partner.
+//! Complice relay: moods, chat messages and photo keys pass through as Signal ciphertext; photos are stored sealed.
 //! A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most two names per code.
 //! The data file and every photo are encrypted with OpenBao transit; the key never leaves OpenBao.
 //! A new photo pushes the partner, an opened one pushes the sender; the APNs key is read from OpenBao KV.

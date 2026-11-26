@@ -1,5 +1,11 @@
-server/target/
-server/pokes.json
+.DS_Store
+
+# app/ (the Xcode project is generated from project.yml)
 *.xcodeproj/
 build/
-.DS_Store
+.build-sim/
+
+# server/ local runs
+server/target/
+server/complice.json
+server/photos/
