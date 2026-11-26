@@ -1,4 +1,4 @@
-// Renders the app icon: two overlapping hearts on a pink gradient.
+// Renders the app icon: two overlapping hearts, white on black.
 // Usage: swift tools/make-icon.swift Complice/Assets.xcassets/AppIcon.appiconset/icon.png
 import CoreGraphics
 import Foundation
@@ -16,9 +16,8 @@ func color(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) -> CGColor {
     CGColor(colorSpace: srgb, components: [r, g, b, a])!
 }
 
-let background = CGGradient(colorsSpace: srgb, colors: [color(1.0, 0.45, 0.62), color(0.80, 0.16, 0.42)] as CFArray,
-                            locations: [0, 1])!
-ctx.drawLinearGradient(background, start: CGPoint(x: 0, y: 0), end: CGPoint(x: size, y: size), options: [])
+ctx.setFillColor(color(0, 0, 0))
+ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
 
 /// A heart of width `w` whose top-left corner of the bounding box is (x, y).
 func heart(x: Double, y: Double, w: Double) -> CGPath {
@@ -35,13 +34,19 @@ func heart(x: Double, y: Double, w: Double) -> CGPath {
     return p
 }
 
-// Back heart: translucent white. Front heart: solid white with a soft shadow, overlapping it.
-ctx.setFillColor(color(1, 1, 1, 0.45))
+// Back heart: white outline. Front heart: solid white, ringed in black so it cuts into the outline.
+let front = heart(x: 400, y: 380, w: 430)
+ctx.setStrokeColor(color(1, 1, 1))
+ctx.setLineWidth(28)
+ctx.setLineJoin(.round)
 ctx.addPath(heart(x: 190, y: 250, w: 430))
-ctx.fillPath()
-ctx.setShadow(offset: CGSize(width: 0, height: 12), blur: 40, color: color(0.45, 0.02, 0.2, 0.45))
+ctx.strokePath()
+ctx.setStrokeColor(color(0, 0, 0))
+ctx.setLineWidth(56)
+ctx.addPath(front)
+ctx.strokePath()
 ctx.setFillColor(color(1, 1, 1))
-ctx.addPath(heart(x: 400, y: 380, w: 430))
+ctx.addPath(front)
 ctx.fillPath()
 
 let url = URL(fileURLWithPath: CommandLine.arguments[1])

@@ -1,8 +1,8 @@
 import PhotosUI
 import SwiftUI
 
-/// The photos between the two of you as a chat: theirs on the left, yours on the right, grouped by
-/// day, with Play Mood pinned under the header and a composer bar at the bottom.
+/// The photos between the two of you as big black-and-white squares: theirs on the left, yours on
+/// the right, grouped by day, with Play Mood in the top-right menu and a composer bar at the bottom.
 struct PhotosTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -38,23 +38,17 @@ struct PhotosTab: View {
                         }
                         ForEach(Array(model.thread.enumerated()), id: \.element.id) { index, photo in
                             let previous = index > 0 ? model.thread[index - 1] : nil
-                            let next = index + 1 < model.thread.count ? model.thread[index + 1] : nil
                             if previous.map({ !Calendar.current.isDate($0.at, inSameDayAs: photo.at) }) ?? true {
                                 DaySeparator(date: photo.at)
                             }
-                            MessageBubble(
-                                photo: photo,
-                                mine: photo.from == model.me,
-                                startsGroup: !sameGroup(previous, photo),
-                                endsGroup: !sameGroup(photo, next) && !(photo.from == model.me && !model.uploads.isEmpty && next == nil)
-                            ) { await open(photo) }
-                            .id(photo.id)
-                            .transition(bubbleTransition(mine: photo.from == model.me))
+                            PhotoTile(photo: photo, mine: photo.from == model.me) { await open(photo) }
+                                .id(photo.id)
+                                .transition(tileTransition(mine: photo.from == model.me))
                         }
                         ForEach(model.uploads) { upload in
-                            UploadBubble(upload: upload, endsGroup: upload.id == model.uploads.last?.id)
+                            UploadTile(upload: upload)
                                 .id(upload.id)
-                                .transition(bubbleTransition(mine: true))
+                                .transition(tileTransition(mine: true))
                         }
                     }
                     .padding(.horizontal, 10)
@@ -68,14 +62,13 @@ struct PhotosTab: View {
                     withAnimation(AppModel.motion) { proxy.scrollTo(last, anchor: .bottom) }
                 }
             }
-            .background { ChatBackground(playOn: model.playOn) }
-            .safeAreaInset(edge: .top, spacing: 0) { PlayMoodBar() }
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .principal) { ChatHeader() }
                 ToolbarItem(placement: .topBarLeading) { SettingsButton() }
+                ToolbarItem(placement: .topBarTrailing) { PlayMoodMenu() }
             }
+            .tint(.primary)
             .refreshable { await model.refresh() }
             .sensoryFeedback(.success, trigger: model.sentCount)
             .photosPicker(isPresented: $showLibrary, selection: $picked, matching: .images)
@@ -107,13 +100,7 @@ struct PhotosTab: View {
         model.uploads.last.map { AnyHashable($0.id) } ?? model.thread.last.map { AnyHashable($0.id) }
     }
 
-    /// Same sender within 5 minutes and the same day: drawn as one group, tail on the last only.
-    private func sameGroup(_ a: PhotoInfo?, _ b: PhotoInfo?) -> Bool {
-        guard let a, let b else { return false }
-        return a.from == b.from && abs(a.at.timeIntervalSince(b.at)) < 300 && Calendar.current.isDate(a.at, inSameDayAs: b.at)
-    }
-
-    private func bubbleTransition(mine: Bool) -> AnyTransition {
+    private func tileTransition(mine: Bool) -> AnyTransition {
         reduceMotion ? .opacity : .asymmetric(
             insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.9, anchor: mine ? .bottomTrailing : .bottomLeading)).combined(with: .opacity),
             removal: .opacity
@@ -129,7 +116,7 @@ struct PhotosTab: View {
             Button { showLibrary = true } label: {
                 HStack {
                     Image(systemName: model.playOn ? "dice" : "eye")
-                        .foregroundStyle(model.playOn ? Color.plum : Color.secondary)
+                        .foregroundStyle(.secondary)
                         .contentTransition(.symbolEffect(.replace))
                     Text(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
                         .foregroundStyle(.secondary)
@@ -138,8 +125,7 @@ struct PhotosTab: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(Color(.systemBackground), in: .capsule)
-                .overlay(Capsule().strokeBorder(Color(.separator), lineWidth: 0.5))
+                .overlay(Rectangle().strokeBorder(Color.primary, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
@@ -161,55 +147,6 @@ struct PhotosTab: View {
         if let image = await model.open(photo) {
             viewing = Viewing(image: image, from: photo.from, replayable: replayable)
         }
-    }
-}
-
-/// Partner's initial, name and current mood, in the navigation bar.
-private struct ChatHeader: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(String(model.partnerName.prefix(1)).uppercased())
-                .font(.subheadline.bold())
-                .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
-                .background(LinearGradient(colors: [.ink, .plum], startPoint: .topLeading, endPoint: .bottomTrailing), in: .circle)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 4) {
-                    Text(model.partnerName.capitalized).font(.headline)
-                    if model.security?.verified == true {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                            .accessibilityLabel("Safety number verified")
-                    }
-                }
-                if let mood = model.partner {
-                    Text("\(mood.mood) \(moodLabel(mood.mood))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.opacity)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// A soft tint behind the chat, warmer pink normally and purple while Play Mood is on.
-private struct ChatBackground: View {
-    let playOn: Bool
-
-    var body: some View {
-        LinearGradient(
-            colors: [Color(.systemBackground), (playOn ? Color.plum : Color.ink).opacity(0.05)],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .ignoresSafeArea()
-        .animation(AppModel.motion, value: playOn)
     }
 }
 
@@ -279,36 +216,19 @@ private struct NotificationNotice: View {
     }
 }
 
-/// Play Mood, pinned under the header. It starts only when both of you agree; either can end it.
-private struct PlayMoodBar: View {
+/// Play Mood in the top-right corner. It starts only when both of you agree; either can end it.
+private struct PlayMoodMenu: View {
     @Environment(AppModel.self) private var model
     @State private var confirmEnd = false
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: model.playOn ? "dice.fill" : "dice")
-                .font(.title3)
-                .foregroundStyle(.plum)
+        Menu {
+            Section(subtitle) { actions }
+        } label: {
+            Label("Play Mood", systemImage: model.playOn ? "dice.fill" : "dice")
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.pulse, isActive: model.play.state == "requested")
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Play Mood").font(.subheadline.weight(.semibold))
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .contentTransition(.opacity)
-            }
-            Spacer(minLength: 4)
-            actions
-                .controlSize(.small)
-                .tint(.plum)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .bottom) { Divider() }
-        .animation(AppModel.motion, value: model.play)
         .confirmationDialog("End Play Mood?", isPresented: $confirmEnd, titleVisibility: .visible) {
             Button("End Play Mood", role: .destructive) { Task { await model.stopPlay() } }
         } message: {
@@ -320,211 +240,198 @@ private struct PlayMoodBar: View {
 
     private var subtitle: String {
         switch model.play.state {
-        case "on": "On: photos can be viewed again and saved if allowed"
+        case "on": "Play Mood is on: photos can be viewed again and saved if allowed"
         case "requested" where invitedByMe: "Waiting for \(model.partnerName) to join…"
-        case "requested": "\(model.play.by ?? model.partnerName) invites you to play"
-        default: "View photos again and again, when you both agree"
+        case "requested": "\(model.play.by ?? model.partnerName) invites you to Play Mood"
+        default: "Play Mood: view photos again and again, when you both agree"
         }
     }
 
     @ViewBuilder private var actions: some View {
         switch model.play.state {
         case "on":
-            Button("End", role: .destructive) { confirmEnd = true }.buttonStyle(.bordered)
+            Button("End Play Mood", role: .destructive) { confirmEnd = true }
         case "requested" where invitedByMe:
-            Button("Cancel") { Task { await model.stopPlay() } }.buttonStyle(.bordered)
+            Button("Cancel Invitation") { Task { await model.stopPlay() } }
         case "requested":
-            HStack(spacing: 6) {
-                Button("Join") { Task { await model.startPlay() } }.buttonStyle(.borderedProminent)
-                Button("Decline", systemImage: "xmark") { Task { await model.stopPlay() } }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
-            }
+            Button("Join", systemImage: "checkmark") { Task { await model.startPlay() } }
+            Button("Decline", systemImage: "xmark") { Task { await model.stopPlay() } }
         default:
-            Button("Invite") { Task { await model.startPlay() } }.buttonStyle(.bordered)
+            Button("Invite \(model.partnerName)", systemImage: "dice") { Task { await model.startPlay() } }
         }
     }
 }
 
-/// The squared corner on the sender's side marks the last bubble of a group, like a chat tail.
-private func bubbleShape(mine: Bool, tail: Bool) -> UnevenRoundedRectangle {
-    let big: CGFloat = 18, small: CGFloat = 5
-    return UnevenRoundedRectangle(
-        topLeadingRadius: big,
-        bottomLeadingRadius: !mine && tail ? small : big,
-        bottomTrailingRadius: mine && tail ? small : big,
-        topTrailingRadius: big
-    )
-}
+/// Side of every photo square.
+private let tileSide: CGFloat = 260
 
-/// Time, and on my photos the delivery state: one check delivered, two checks opened.
-private struct MessageMeta: View {
-    let at: Date
-    let mine: Bool
-    let opened: Bool
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Text(at, format: .dateTime.hour().minute())
-            if mine {
-                ZStack(alignment: .leading) {
-                    Image(systemName: "checkmark")
-                    if opened { Image(systemName: "checkmark").offset(x: 4) }
-                }
-                .font(.system(size: 9, weight: .bold))
-                .frame(width: 14, alignment: .leading)
-                .accessibilityLabel(opened ? "Opened" : "Delivered")
-            }
-        }
-        .font(.caption2)
-        .foregroundStyle(mine ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
-    }
-}
-
-private struct MessageBubble: View {
+/// One photo as a big square: mine filled black (white in dark mode), theirs outlined. While Play
+/// Mood is on, a Play Mood photo I've opened shows its preview, so it can be seen at a glance.
+private struct PhotoTile: View {
     @Environment(AppModel.self) private var model
     let photo: PhotoInfo
     let mine: Bool
-    let startsGroup: Bool
-    let endsGroup: Bool
     let open: () async -> Void
+    @State private var preview: UIImage?
 
     private var isPlay: Bool { photo.play == true }
     private var canOpen: Bool { !mine && (photo.openedAt == nil || (isPlay && model.playOn)) }
-    private var fill: Color { mine ? (isPlay ? .plumBubble : .inkBubble) : Color(.secondarySystemBackground) }
+    /// Only replayable photos: fetching an unopened one would open it, and my own keys are gone.
+    private var previewable: Bool { !mine && isPlay && model.playOn && photo.openedAt != nil }
 
     var body: some View {
         HStack {
-            if mine { Spacer(minLength: 64) }
-            VStack(alignment: .leading, spacing: 8) {
-                content
+            if mine { Spacer(minLength: 0) }
+            VStack(alignment: mine ? .trailing : .leading, spacing: 6) {
+                Button { Task { await open() } } label: { square }
+                    .buttonStyle(.plain)
+                    .disabled(!canOpen)
+                    .accessibilityLabel(accessibilityText)
+                    .accessibilityHint(canOpen ? (isPlay ? "Opens the photo" : "Opens the photo. It can be viewed only once.") : "")
                 if isPlay && model.playOn { saveRow }
-                MessageMeta(at: photo.at, mine: mine, opened: photo.openedAt != nil)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 9)
-            .padding(.bottom, 6)
-            .frame(minWidth: 150, alignment: .leading)
-            .foregroundStyle(mine ? Color.white : Color.primary)
-            .background(fill, in: bubbleShape(mine: mine, tail: endsGroup))
-            .overlay {
-                if isPlay && !mine { bubbleShape(mine: mine, tail: endsGroup).strokeBorder(.plum.opacity(0.6), lineWidth: 1.5) }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            if !mine { Spacer(minLength: 64) }
+            if !mine { Spacer(minLength: 0) }
         }
-        .padding(.top, startsGroup ? 8 : 2)
+        .padding(.top, 10)
         .animation(AppModel.motion, value: photo)
         .animation(AppModel.motion, value: model.playOn)
-    }
-
-    @ViewBuilder private var content: some View {
-        if canOpen {
-            Button { Task { await open() } } label: {
-                row(icon: isPlay ? "dice.fill" : "eye.circle.fill",
-                    iconColor: isPlay ? .plum : .ink,
-                    title: photo.openedAt == nil ? "Photo" : "View Again",
-                    subtitle: isPlay ? "Play Mood: view it as often as you like" : "Tap to view. You can see it only once.")
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(isPlay ? "Opens the photo" : "Opens the photo. It can be viewed only once.")
-        } else if mine {
-            row(icon: isPlay ? "dice.fill" : "photo.fill", iconColor: .white,
-                title: "Photo", subtitle: photo.openedAt == nil ? "Not opened yet" : "Opened")
-        } else {
-            row(icon: "eye.slash", iconColor: .secondary, title: "Photo", subtitle: "Opened")
-                .opacity(0.7)
+        .task(id: previewable) {
+            guard previewable else { preview = nil; return }
+            if let data = try? await SecureChannel.openPhoto(photo) { preview = UIImage(data: data) }
         }
     }
 
-    private func row(icon: String, iconColor: Color, title: String, subtitle: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(iconColor)
-                .frame(width: 34, height: 34)
-                .background((mine ? Color.white : iconColor).opacity(0.18), in: .circle)
-                .contentTransition(.symbolEffect(.replace))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.body.weight(.semibold))
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(mine ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+    private var square: some View {
+        ZStack {
+            if mine { Color.primary } else { Color(.systemBackground) }
+            if let preview, previewable {
+                CaptureProof(image: preview, fill: true)
+                    .transition(.opacity)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: icon)
+                        .font(.system(size: 40, weight: .light))
+                        .contentTransition(.symbolEffect(.replace))
+                    Text(caption).font(.footnote.weight(.medium))
+                }
+                .opacity(!mine && !canOpen ? 0.4 : 1)
             }
         }
-        .accessibilityElement(children: .combine)
+        .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
+        .frame(width: tileSide, height: tileSide)
+        .clipped()
+        .overlay { Rectangle().strokeBorder(Color.primary, lineWidth: 1) }
+        .overlay(alignment: .topLeading) {
+            if isPlay { badge(Image(systemName: "dice.fill")) }
+        }
+        .overlay(alignment: .bottomTrailing) { badge(meta) }
+        .contentShape(.rect)
+    }
+
+    private var icon: String {
+        if mine { return isPlay ? "dice" : "photo" }
+        if !canOpen { return "eye.slash" }
+        return isPlay ? "dice" : "eye"
+    }
+
+    private var caption: String {
+        if mine { return photo.openedAt == nil ? "Not opened yet" : "Opened" }
+        if !canOpen { return "Opened" }
+        return photo.openedAt == nil ? "Tap to view" : "View again"
+    }
+
+    private var accessibilityText: String {
+        "Photo, \(caption), \(photo.at.formatted(.dateTime.hour().minute()))"
+    }
+
+    /// Time, and on my photos the delivery state: one check delivered, two checks opened.
+    private var meta: some View {
+        HStack(spacing: 3) {
+            Text(photo.at, format: .dateTime.hour().minute())
+            if mine {
+                ZStack(alignment: .leading) {
+                    Image(systemName: "checkmark")
+                    if photo.openedAt != nil { Image(systemName: "checkmark").offset(x: 4) }
+                }
+                .font(.system(size: 9, weight: .bold))
+                .frame(width: 14, alignment: .leading)
+            }
+        }
+        .font(.caption2.monospacedDigit())
+    }
+
+    /// Black-on-white label in a tile corner, readable over a preview too.
+    private func badge(_ content: some View) -> some View {
+        content
+            .font(.caption2)
+            .foregroundStyle(mine ? Color.primary : Color(.systemBackground))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(mine ? Color(.systemBackground) : Color.primary)
+            .padding(8)
+            .accessibilityHidden(true)
     }
 
     /// Asking to save (receiver) and answering (sender), only for Play Mood photos while it's on.
     @ViewBuilder private var saveRow: some View {
-        switch (mine, photo.save ?? "none") {
-        case (false, "none"):
-            Button("Ask to Save", systemImage: "square.and.arrow.down") { Task { await model.requestSave(photo) } }
-                .buttonStyle(.bordered).controlSize(.small).tint(.plum)
-        case (false, "requested"):
-            Label("Save requested", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary)
-        case (false, "approved"):
-            Button("Save to Photos", systemImage: "square.and.arrow.down.fill") { Task { await model.saveToPhotos(photo) } }
-                .buttonStyle(.borderedProminent).controlSize(.small).tint(.plumBubble)
-                .foregroundStyle(.white) // the bubble's primary text color would otherwise win
-        case (false, "denied"):
-            Label("\(photo.from) would rather you didn't save it", systemImage: "hand.raised").font(.footnote).foregroundStyle(.secondary)
-        case (true, "requested"):
-            VStack(alignment: .leading, spacing: 6) {
-                Text("\(model.partnerName) asks to save it").font(.footnote.weight(.semibold))
+        Group {
+            switch (mine, photo.save ?? "none") {
+            case (false, "none"):
+                Button("Ask to Save", systemImage: "square.and.arrow.down") { Task { await model.requestSave(photo) } }
+                    .buttonStyle(.bordered)
+            case (false, "requested"):
+                Label("Save requested", systemImage: "hourglass").foregroundStyle(.secondary)
+            case (false, "approved"):
+                Button("Save to Photos", systemImage: "square.and.arrow.down.fill") { Task { await model.saveToPhotos(photo) } }
+                    .buttonStyle(.borderedProminent)
+            case (false, "denied"):
+                Label("\(photo.from) would rather you didn't save it", systemImage: "hand.raised").foregroundStyle(.secondary)
+            case (true, "requested"):
                 HStack {
+                    Text("\(model.partnerName) asks to save it").font(.footnote.weight(.semibold))
                     Button("Allow") { Task { await model.answerSave(photo, allow: true) } }
                         .buttonStyle(.borderedProminent)
                     Button("Decline") { Task { await model.answerSave(photo, allow: false) } }
                         .buttonStyle(.bordered)
-                        .foregroundStyle(.white) // tinted white text would vanish on the bubble
                 }
-                .controlSize(.small)
-                .tint(.white)
-                .foregroundStyle(Color.plumBubble)
+            case (true, "approved"):
+                Label("\(model.partnerName) can save it", systemImage: "checkmark").foregroundStyle(.secondary)
+            case (true, "denied"):
+                Label("You declined saving", systemImage: "hand.raised").foregroundStyle(.secondary)
+            default:
+                EmptyView()
             }
-        case (true, "approved"):
-            Label("\(model.partnerName) can save it", systemImage: "checkmark").font(.footnote)
-        case (true, "denied"):
-            Label("You declined saving", systemImage: "hand.raised").font(.footnote)
-        default:
-            EmptyView()
         }
+        .font(.footnote)
+        .controlSize(.small)
+        .buttonBorderShape(.roundedRectangle(radius: 0))
     }
 }
 
-/// My photo on its way up: a thumbnail and a clock until the server has it.
-private struct UploadBubble: View {
+/// My photo on its way up: its thumbnail, dimmed, until the server has it.
+private struct UploadTile: View {
     let upload: AppModel.Upload
-    let endsGroup: Bool
 
     var body: some View {
         HStack {
-            Spacer(minLength: 64)
-            VStack(alignment: .trailing, spacing: 6) {
-                HStack(spacing: 10) {
-                    if let thumbnail = upload.thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 44, height: 44)
-                            .clipShape(.rect(cornerRadius: 8))
-                            .accessibilityHidden(true)
-                    }
-                    ProgressView().tint(.white)
-                    Text("Sending…")
+            Spacer(minLength: 0)
+            ZStack {
+                Color.black
+                if let thumbnail = upload.thumbnail {
+                    Image(uiImage: thumbnail).resizable().scaledToFill().opacity(0.5)
                 }
-                Image(systemName: "clock").font(.caption2).opacity(0.85)
+                VStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text("Sending…").font(.footnote.weight(.medium))
+                }
+                .foregroundStyle(.white)
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Color.inkBubble.opacity(0.75), in: bubbleShape(mine: true, tail: endsGroup))
+            .frame(width: tileSide, height: tileSide)
+            .clipped()
+            .grayscale(1)
         }
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
+        .padding(.top, 10)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sending photo")
     }
 }
@@ -534,6 +441,7 @@ private struct UploadBubble: View {
 /// still shows (never lost, since the server already deleted it) but is capturable. Recheck after major iOS updates.
 private struct CaptureProof: UIViewRepresentable {
     let image: UIImage
+    var fill = false
 
     func makeUIView(context: Context) -> UIView {
         let field = UITextField()
@@ -547,7 +455,8 @@ private struct CaptureProof: UIViewRepresentable {
         container.subviews.forEach { $0.removeFromSuperview() }
         container.isUserInteractionEnabled = false
         let imageView = UIImageView(image: image)
-        imageView.contentMode = .scaleAspectFit
+        imageView.contentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        container.clipsToBounds = true
         imageView.frame = container.bounds
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(imageView)
