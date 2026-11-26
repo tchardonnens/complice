@@ -1,0 +1,283 @@
+import CryptoKit
+import Foundation
+import LibSignalClient
+
+/// What travels inside a Signal message. The server only ever sees the ciphertext.
+enum Payload: Codable {
+    case mood(Mood)
+    /// The AES-256-GCM key of a photo the server stores encrypted under `id`.
+    case photoKey(id: String, key: Data)
+}
+
+enum ChannelError: LocalizedError {
+    case identityChanged(partner: String)
+    case partnerNotReady
+    case photoKeyMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .identityChanged(let partner): "\(partner)'s safety number changed. Review it in Settings before sending."
+        case .partnerNotReady: "Your partner needs to update Complice before you can send them anything."
+        case .photoKeyMissing: "This photo's key hasn't arrived yet. Pull to refresh, then try again."
+        }
+    }
+}
+
+/// End-to-end encryption with the partner, over libsignal (Signal Protocol: PQXDH + Double Ratchet).
+/// Every step that reads or advances the ratchet holds an exclusive file lock and reloads the state
+/// first, because the app, the share extension and the widget are separate processes.
+enum SecureChannel {
+    /// Where this phone's state lives; tests point it elsewhere to play two people.
+    nonisolated(unsafe) static var stateURL: URL = {
+        let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.tchardonnens.complice")
+            ?? URL.applicationSupportDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appending(path: "signal-state.json")
+    }()
+
+    private static let context = NullContext()
+    private static let refillBelow = 20
+
+    // MARK: State, under the lock
+
+    /// Runs `body` on the freshly loaded state with the lock held, then saves what it changed.
+    @discardableResult
+    static func withState<T>(_ body: (StateStore) throws -> T) throws -> T {
+        let fd = open(stateURL.path + ".lock", O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        flock(fd, LOCK_EX)
+        defer { flock(fd, LOCK_UN); close(fd) }
+
+        let state = try (try? Data(contentsOf: stateURL)).map { try JSONDecoder().decode(CryptoState.self, from: $0) } ?? CryptoState.generate()
+        let store = StateStore(state)
+        let result = try body(store)
+        // Readable after the first unlock since boot, so the widget can refresh on a locked phone.
+        try JSONEncoder().encode(store.state).write(to: stateURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return result
+    }
+
+    // MARK: Keys
+
+    /// Publishes this phone's public keys once, and tops up one-time prekeys when they run low.
+    static func publishKeys() async throws {
+        let bundle: KeyBundle? = try withState { store in
+            guard !store.state.published else { return nil }
+            let identity = try IdentityKeyPair(bytes: store.state.identity)
+            let signed = try SignedPreKeyRecord(bytes: store.state.signedPreKey)
+            let kyber = try KyberPreKeyRecord(bytes: store.state.kyberPreKey)
+            return KeyBundle(
+                registrationId: store.state.registrationId,
+                identityKey: identity.identityKey.serialize().base64EncodedString(),
+                signedPrekey: SignedKey(id: signed.id, key: try signed.publicKey().serialize().base64EncodedString(), signature: signed.signature.base64EncodedString()),
+                kyberPrekey: SignedKey(id: kyber.id, key: try kyber.publicKey().serialize().base64EncodedString(), signature: kyber.signature.base64EncodedString()),
+                prekeys: try store.state.makePreKeys(50)
+            )
+        }
+        if let bundle {
+            try await API.publishKeys(bundle)
+            try withState { $0.state.published = true }
+            return
+        }
+        if try await API.keyCount() < refillBelow {
+            let more = try withState { try $0.state.makePreKeys(50) }
+            try await API.addPreKeys(more)
+        }
+    }
+
+    // MARK: Sending
+
+    static func send(_ payload: Payload) async throws {
+        let plaintext = try JSONEncoder().encode(payload)
+        if try withState({ $0.state.session == nil }) {
+            try await startSession()
+        }
+        let (kind, body): (UInt8, Data) = try withState { store in
+            if store.state.pendingIdentity != nil { throw ChannelError.identityChanged(partner: store.state.partnerName ?? "Your partner") }
+            let (me, partner) = try addresses(store)
+            let message = try signalEncrypt(message: plaintext, for: partner, localAddress: me, sessionStore: store, identityStore: store, context: context)
+            return (message.messageType.rawValue, message.serialize())
+        }
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString())
+    }
+
+    /// Fetches the partner's bundle (using up one of their one-time prekeys) and runs PQXDH.
+    private static func startSession() async throws {
+        let partner: PartnerKeys
+        do {
+            partner = try await API.partnerKeys()
+        } catch let error as API.Failure where error.status == 404 {
+            throw ChannelError.partnerNotReady
+        }
+        let b = partner.bundle
+        try withState { store in
+            store.state.partnerName = partner.name
+            guard store.state.session == nil else { return } // another process got there first
+            let identity = try IdentityKey(bytes: Data(base64Encoded: b.identityKey) ?? Data())
+            let oneTime = b.prekeys.first
+            let decode = { (s: String) in Data(base64Encoded: s) ?? Data() }
+            let bundle = if let oneTime {
+                try PreKeyBundle(
+                    registrationId: b.registrationId, deviceId: 1,
+                    prekeyId: oneTime.id, prekey: try PublicKey(decode(oneTime.key)),
+                    signedPrekeyId: b.signedPrekey.id, signedPrekey: try PublicKey(decode(b.signedPrekey.key)), signedPrekeySignature: decode(b.signedPrekey.signature),
+                    identity: identity,
+                    kyberPrekeyId: b.kyberPrekey.id, kyberPrekey: try KEMPublicKey(decode(b.kyberPrekey.key)), kyberPrekeySignature: decode(b.kyberPrekey.signature))
+            } else {
+                try PreKeyBundle(
+                    registrationId: b.registrationId, deviceId: 1,
+                    signedPrekeyId: b.signedPrekey.id, signedPrekey: try PublicKey(decode(b.signedPrekey.key)), signedPrekeySignature: decode(b.signedPrekey.signature),
+                    identity: identity,
+                    kyberPrekeyId: b.kyberPrekey.id, kyberPrekey: try KEMPublicKey(decode(b.kyberPrekey.key)), kyberPrekeySignature: decode(b.kyberPrekey.signature))
+            }
+            let (me, partnerAddress) = try addresses(store)
+            do {
+                try processPreKeyBundle(bundle, for: partnerAddress, ourAddress: me, sessionStore: store, identityStore: store, context: context)
+            } catch SignalError.untrustedIdentity {
+                store.state.pendingIdentity = identity.serialize()
+                throw ChannelError.identityChanged(partner: partner.name)
+            }
+        }
+    }
+
+    // MARK: Receiving
+
+    /// Decrypts everything waiting in the inbox, applies it, and acknowledges it. Returns whether
+    /// anything new arrived. Messages from a changed identity stay queued until it's accepted.
+    @discardableResult
+    static func receive() async throws -> Bool {
+        let envelopes = try await API.inbox()
+        guard !envelopes.isEmpty else { return false }
+        let (done, changed): ([String], Bool) = try withState { store in
+            var done: [String] = [], changed = false
+            for envelope in envelopes {
+                if store.state.processed.contains(envelope.id) { done.append(envelope.id); continue }
+                if store.state.partnerName == nil { store.state.partnerName = envelope.from }
+                do {
+                    let plaintext = try decrypt(envelope, store)
+                    if let payload = try? JSONDecoder().decode(Payload.self, from: plaintext) {
+                        apply(payload, to: &store.state)
+                        changed = true
+                    }
+                } catch SignalError.untrustedIdentity {
+                    break // keep this and later messages until the user accepts the new key
+                } catch {
+                    print("dropping undecryptable message \(envelope.id): \(error)")
+                }
+                store.state.markProcessed(envelope.id)
+                done.append(envelope.id)
+            }
+            return (done, changed || store.state.pendingIdentity != nil)
+        }
+        if !done.isEmpty { try await API.ackInbox(done) }
+        return changed
+    }
+
+    private static func decrypt(_ envelope: Envelope, _ store: StateStore) throws -> Data {
+        let body = Data(base64Encoded: envelope.body) ?? Data()
+        let (me, partner) = try addresses(store, partnerName: envelope.from)
+        if envelope.kind == CiphertextMessage.MessageType.preKey.rawValue {
+            let message = try PreKeySignalMessage(bytes: body)
+            do {
+                return try signalDecryptPreKey(message: message, from: partner, localAddress: me,
+                    sessionStore: store, identityStore: store, preKeyStore: store, signedPreKeyStore: store, kyberPreKeyStore: store, context: context)
+            } catch SignalError.untrustedIdentity(let reason) {
+                store.state.pendingIdentity = IdentityKey(publicKey: message.identityKey).serialize()
+                throw SignalError.untrustedIdentity(reason)
+            }
+        }
+        return try signalDecrypt(message: SignalMessage(bytes: body), from: partner, to: me, sessionStore: store, identityStore: store, context: context)
+    }
+
+    private static func apply(_ payload: Payload, to state: inout CryptoState) {
+        switch payload {
+        case .mood(let mood): state.partnerMood = mood
+        case .photoKey(let id, let key): state.photoKeys[id] = key
+        }
+    }
+
+    // MARK: Trust
+
+    struct Status {
+        var partner: String?
+        var verified: Bool
+        var identityChanged: Bool
+        var partnerMood: Mood?
+    }
+
+    static func status() throws -> Status {
+        try withState { Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil, partnerMood: $0.state.partnerMood) }
+    }
+
+    /// The 60-digit safety number both phones show; equal digits mean no one is in the middle.
+    /// Shows the pending identity's number while a change awaits review.
+    static func safetyNumber() throws -> String? {
+        try withState { store in
+            guard let name = store.state.partnerName, let theirs = store.state.pendingIdentity ?? store.state.partnerIdentity else { return nil }
+            let mine = try IdentityKeyPair(bytes: store.state.identity).identityKey.publicKey
+            let fingerprint = try NumericFingerprintGenerator(iterations: 5200).create(
+                version: 2, localIdentifier: Data(myName.utf8), localKey: mine,
+                remoteIdentifier: Data(name.utf8), remoteKey: try IdentityKey(bytes: theirs).publicKey)
+            return fingerprint.displayable.formatted
+        }
+    }
+
+    static func setVerified(_ verified: Bool) throws { try withState { $0.state.verified = verified } }
+
+    /// Trusts the partner's new identity: a fresh session starts and it's unverified again.
+    static func acceptNewIdentity() throws {
+        try withState { store in
+            guard let pending = store.state.pendingIdentity else { return }
+            store.state.partnerIdentity = pending
+            store.state.pendingIdentity = nil
+            store.state.session = nil
+            store.state.verified = false
+        }
+    }
+
+    // MARK: Photos
+
+    static func photoKey(_ id: String) throws -> Data? { try withState { $0.state.photoKeys[id] } }
+
+    /// Encrypts the photo with its own key, sends the key through Signal, then uploads the sealed
+    /// bytes under the same id, so the photo never reaches the partner without its key.
+    static func sendPhoto(_ jpeg: Data) async throws {
+        let (sealed, key) = try PhotoCrypto.seal(jpeg)
+        let id = UUID().uuidString
+        try await send(.photoKey(id: id, key: key))
+        try await API.sendPhoto(sealed: sealed, id: id)
+    }
+
+    /// The photo's JPEG. The key is checked before downloading: the server deletes a view-once
+    /// photo as it hands it over, so a missing key found afterwards would lose the photo.
+    static func openPhoto(_ photo: PhotoInfo) async throws -> Data {
+        guard photo.e2e == true else { return try await API.openPhoto(photo.id) }
+        guard let key = try photoKey(photo.id) else { throw ChannelError.photoKeyMissing }
+        return try PhotoCrypto.open(try await API.openPhoto(photo.id), key: key)
+    }
+
+    /// Forgets keys of photos that can't be opened any more, so even this phone can't decrypt them.
+    static func forgetPhotoKeys(_ ids: Set<String>) throws {
+        guard !ids.isEmpty else { return }
+        try withState { store in ids.forEach { store.state.photoKeys[$0] = nil } }
+    }
+
+    private static var myName: String { sharedDefaults.string(forKey: "name") ?? "" }
+
+    private static func addresses(_ store: StateStore, partnerName: String? = nil) throws -> (me: ProtocolAddress, partner: ProtocolAddress) {
+        guard let partner = partnerName ?? store.state.partnerName else { throw ChannelError.partnerNotReady }
+        return (try ProtocolAddress(name: myName, deviceId: 1), try ProtocolAddress(name: partner, deviceId: 1))
+    }
+}
+
+/// A photo's own AES-256-GCM key; the server stores only `sealed`, the key goes through Signal.
+enum PhotoCrypto {
+    static func seal(_ jpeg: Data) throws -> (sealed: Data, key: Data) {
+        let key = SymmetricKey(size: .bits256)
+        guard let sealed = try AES.GCM.seal(jpeg, using: key).combined else { throw CocoaError(.coderInvalidValue) }
+        return (sealed, key.withUnsafeBytes { Data($0) })
+    }
+
+    static func open(_ sealed: Data, key: Data) throws -> Data {
+        try AES.GCM.open(AES.GCM.SealedBox(combined: sealed), using: SymmetricKey(data: key))
+    }
+}

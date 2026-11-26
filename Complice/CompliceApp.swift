@@ -44,7 +44,14 @@ struct MainView: View {
             if scenePhase == .active { await model.stayLive() }
         }
         .sheet(isPresented: $model.showSettings, onDismiss: { Task { await model.refresh() } }) {
-            SettingsView()
+            SettingsView().environment(model) // sheets don't inherit the TabView's environment
+        }
+        .sheet(isPresented: $model.showSafetyNumber) {
+            NavigationStack {
+                SafetyNumberView()
+                    .toolbar { Button("Done") { model.showSafetyNumber = false } }
+            }
+            .environment(model)
         }
         .alert("Something Went Wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("OK", role: .cancel) {}

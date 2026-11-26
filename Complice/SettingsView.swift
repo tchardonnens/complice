@@ -106,6 +106,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var confirmLeave = false
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         NavigationStack {
@@ -124,6 +125,24 @@ struct SettingsView: View {
                     Text("Couple Code")
                 } footer: {
                     Text("You and your partner use the same code. Keep it private: anyone with it can join your couple.")
+                }
+
+                Section {
+                    NavigationLink {
+                        SafetyNumberView()
+                    } label: {
+                        LabeledContent("Safety Number") {
+                            if model.security?.identityChanged == true {
+                                Label("Changed", systemImage: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                            } else if model.security?.verified == true {
+                                Label("Verified", systemImage: "checkmark.shield.fill").foregroundStyle(.green)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("End-to-End Encryption")
+                } footer: {
+                    Text("Moods and photos are encrypted on your phone with the Signal Protocol. The server stores them but can't read them.")
                 }
 
                 Section {
@@ -162,6 +181,81 @@ struct SettingsView: View {
             } message: {
                 Text("You'll need your partner's code to rejoin.")
             }
+        }
+    }
+}
+
+/// The safety number: 60 digits both phones derive from the two identity keys. Equal digits on
+/// both phones mean no one, the server included, sits in the middle.
+struct SafetyNumberView: View {
+    @Environment(AppModel.self) private var model
+    @State private var number: String?
+    @State private var confirmAccept = false
+
+    var body: some View {
+        Form {
+            Section {
+                if let number {
+                    let groups = stride(from: 0, to: number.count, by: 5).map {
+                        String(number.dropFirst($0).prefix(5))
+                    }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 12) {
+                        ForEach(groups.indices, id: \.self) { Text(groups[$0]).font(.title3.monospacedDigit()) }
+                    }
+                    .padding(.vertical, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Safety number \(groups.joined(separator: " "))")
+                } else {
+                    Text("Available once you and \(model.partnerName) have exchanged a mood or a photo.")
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Compare these numbers with \(model.partnerName)'s phone, side by side. If they match, your moods and photos can only be read on your two phones.")
+            }
+
+            if model.security?.identityChanged == true {
+                Section {
+                    Button("Accept New Safety Number", role: .destructive) { confirmAccept = true }
+                } header: {
+                    Label("\(model.partnerName)'s safety number changed", systemImage: "exclamationmark.shield")
+                } footer: {
+                    Text("This happens when \(model.partnerName) reinstalls Complice or gets a new phone. Compare the new number with theirs before accepting. Until then, nothing is sent or received.")
+                }
+            } else if number != nil {
+                Section {
+                    Button(model.security?.verified == true ? "Clear Verification" : "Mark as Verified") {
+                        Task { await model.setVerified(!(model.security?.verified ?? false)) }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Safety Number")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: model.security?.identityChanged) { number = try? SecureChannel.safetyNumber() }
+        .confirmationDialog("Accept the new safety number?", isPresented: $confirmAccept, titleVisibility: .visible) {
+            Button("Accept", role: .destructive) { Task { await model.acceptNewIdentity() } }
+        } message: {
+            Text("Only accept if it matches \(model.partnerName)'s phone.")
+        }
+    }
+}
+
+/// Shown at the top of both tabs while the partner's identity change awaits review.
+struct IdentityChangedNotice: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.security?.identityChanged == true {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange).font(.title3)
+                Text("\(model.partnerName)'s safety number changed. Nothing is sent until you review it.")
+                    .font(.footnote)
+                Spacer(minLength: 0)
+                Button("Review") { model.showSafetyNumber = true }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
+            .padding(10)
+            .background(.orange.opacity(0.12), in: .rect(cornerRadius: 12))
         }
     }
 }

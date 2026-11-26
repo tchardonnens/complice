@@ -12,6 +12,13 @@ settings:
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1"
+packages:
+  # Signal's libsignal (AGPL-3.0): the Swift package and its prebuilt Rust library, same release.
+  LibSignalClient:
+    url: https://github.com/signalapp/libsignal
+    exactVersion: 0.108.7
+  LibSignalFfi:
+    path: Packages/LibSignalFfi
 targets:
   Complice:
     type: application
@@ -20,6 +27,8 @@ targets:
     dependencies:
       - target: CompliceWidget
       - target: CompliceShare
+      - package: LibSignalClient
+      - package: LibSignalFfi
     entitlements:
       path: Complice/Complice.entitlements
       properties:
@@ -45,6 +54,9 @@ targets:
     type: app-extension
     platform: iOS
     sources: [CompliceWidget, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfi
     entitlements:
       path: CompliceWidget/CompliceWidget.entitlements
       properties:
@@ -64,6 +76,9 @@ targets:
     type: app-extension
     platform: iOS
     sources: [CompliceShare, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfi
     entitlements:
       path: CompliceShare/CompliceShare.entitlements
       properties:
@@ -83,3 +98,21 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.share
+  # Both people end to end against a real server: COMPLICE_TEST_SERVER=http://127.0.0.1:PORT
+  CompliceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [CompliceTests, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfi
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Complice:
+    build:
+      targets:
+        Complice: all
+    test:
+      targets: [CompliceTests]

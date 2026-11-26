@@ -8,12 +8,15 @@ import WidgetKit
 @MainActor @Observable
 final class AppModel {
     var partner: Mood?
+    /// End-to-end encryption with the partner: verified, or their safety number changed.
+    var security: SecureChannel.Status?
     /// Every photo between the two of you, oldest first.
     var thread: [PhotoInfo] = []
     var play = PlayState()
     var connectionProblem: String?
     var alert: String?
     var showSettings = false
+    var showSafetyNumber = false
     /// Photos on their way up, shown as "Sending…" bubbles at the end of the conversation.
     var uploads: [Upload] = []
     var sendingPhoto: Bool { !uploads.isEmpty }
@@ -39,12 +42,17 @@ final class AppModel {
 
     func refresh() async {
         do {
-            async let mood = API.partnerMood()
+            try await SecureChannel.publishKeys()
+            try await SecureChannel.receive()
             async let photos = API.thread()
             async let playState = API.play()
-            let (newPartner, newThread, newPlay) = try await (mood, photos, playState)
+            let (newThread, newPlay) = try await (photos, playState)
+            let newSecurity = try SecureChannel.status()
+            // Keys of photos that can no longer be opened go, so not even this phone can decrypt them.
+            try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
             withAnimation(Self.motion) {
-                partner = newPartner
+                partner = newSecurity.partnerMood
+                security = newSecurity
                 if inFlight == 0 {
                     thread = newThread
                     play = newPlay
@@ -151,7 +159,7 @@ final class AppModel {
     /// to the library. Add-only access: Complice can't read the library.
     func saveToPhotos(_ photo: PhotoInfo) async {
         do {
-            let data = try await API.openPhoto(photo.id)
+            let data = try await SecureChannel.openPhoto(photo)
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
                 alert = "Allow Complice to add photos in Settings › Complice › Photos."
@@ -164,6 +172,17 @@ final class AppModel {
         } catch {
             alert = describe(error)
         }
+    }
+
+    func setVerified(_ verified: Bool) async {
+        do { try SecureChannel.setVerified(verified) } catch { alert = describe(error) }
+        security = try? SecureChannel.status()
+    }
+
+    /// The user compared the new safety number: trust it, then fetch what was held back.
+    func acceptNewIdentity() async {
+        do { try SecureChannel.acceptNewIdentity() } catch { alert = describe(error) }
+        await refresh()
     }
 
     func enableNotifications() async {
@@ -179,7 +198,7 @@ final class AppModel {
         withAnimation(Self.motion) { sharedDefaults.set(emoji, forKey: "myMood") }
         sentCount += 1
         do {
-            try await API.sendMood(emoji, note: note)
+            try await SecureChannel.send(.mood(Mood(from: me, mood: emoji, note: note, at: .now)))
             sharedDefaults.set(Date.now, forKey: "myMoodAt")
             return true
         } catch {
@@ -198,7 +217,7 @@ final class AppModel {
         let upload = Upload(thumbnail: UIImage(data: jpeg)?.preparingThumbnail(of: CGSize(width: 160, height: 160)))
         withAnimation(Self.motion) { uploads.append(upload) }
         do {
-            try await API.sendPhoto(jpeg: jpeg)
+            try await SecureChannel.sendPhoto(jpeg)
             sentCount += 1
             await refresh()
         } catch {
@@ -211,7 +230,7 @@ final class AppModel {
     func open(_ photo: PhotoInfo) async -> UIImage? {
         defer { Task { await refresh() } }
         do {
-            guard let image = UIImage(data: try await API.openPhoto(photo.id)) else {
+            guard let image = UIImage(data: try await SecureChannel.openPhoto(photo)) else {
                 alert = "That photo couldn't be shown."
                 return nil
             }

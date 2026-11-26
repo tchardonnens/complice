@@ -27,6 +27,49 @@ struct PhotoInfo: Codable, Identifiable, Equatable {
     let openedAt: Date?
     var play: Bool? = nil
     var save: String? = nil
+    /// Encrypted on the sender's phone; its key arrived through Signal.
+    var e2e: Bool? = nil
+}
+
+/// A phone's public Signal keys as the server stores them (base64), snake_case on the wire.
+struct KeyBundle: Codable {
+    var registrationId: UInt32
+    var identityKey: String
+    var signedPrekey: SignedKey
+    var kyberPrekey: SignedKey
+    var prekeys: [OneTimeKey]
+}
+
+struct SignedKey: Codable {
+    var id: UInt32
+    var key: String
+    var signature: String
+}
+
+struct OneTimeKey: Codable {
+    var id: UInt32
+    var key: String
+}
+
+/// The partner's bundle with at most one one-time prekey, which the server removed for us.
+struct PartnerKeys: Decodable {
+    let name: String
+    let bundle: KeyBundle
+
+    init(from decoder: Decoder) throws {
+        enum Keys: CodingKey { case name }
+        name = try decoder.container(keyedBy: Keys.self).decode(String.self, forKey: .name)
+        bundle = try KeyBundle(from: decoder)
+    }
+}
+
+/// One Signal ciphertext waiting in my inbox.
+struct Envelope: Decodable {
+    let id: String
+    let from: String
+    let at: Date
+    let kind: UInt8
+    let body: String
 }
 
 /// Play Mood for the couple: "off", "requested" (by someone), or "on" (since).
@@ -58,27 +101,57 @@ func moodLabel(_ emoji: String) -> String {
 }
 
 enum API {
-    struct Failure: LocalizedError { let errorDescription: String? }
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        var status: Int? = nil
+    }
 
-    static func sendMood(_ mood: String, note: String) async throws {
-        var req = try request(try url("moods"))
+
+    /// Uploads a photo already encrypted on this phone, under an id this phone chose (its key went
+    /// to the partner through Signal first, so the photo never arrives without it).
+    static func sendPhoto(sealed: Data, id: String) async throws {
+        var req = try request(url("photos", from: true, extra: [URLQueryItem(name: "e2e", value: "true"), URLQueryItem(name: "id", value: id)]))
+        req.httpMethod = "POST"
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.httpBody = sealed
+        _ = try await fetch(req)
+    }
+
+    // MARK: Signal key directory and ciphertext inbox (the server can't read either)
+
+    static func publishKeys(_ bundle: KeyBundle) async throws { _ = try await send("keys", method: "PUT", json: bundle) }
+    static func addPreKeys(_ keys: [OneTimeKey]) async throws { _ = try await send("keys/prekeys", json: keys) }
+    static func partnerKeys() async throws -> PartnerKeys { try decoder.decode(PartnerKeys.self, from: try await call("keys/partner")) }
+
+    static func keyCount() async throws -> Int {
+        struct Count: Decodable { let prekeys: Int }
+        return try decoder.decode(Count.self, from: try await call("keys/count")).prekeys
+    }
+
+    static func sendEnvelope(kind: UInt8, body: String) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String }
+        var req = try request(url("inbox", from: true))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(["from": name, "mood": mood, "note": note])
-        try check(try await URLSession.shared.data(for: req))
-    }
-
-    /// The partner's latest mood, nil if they haven't shared one yet.
-    static func partnerMood() async throws -> Mood? {
-        try decoder.decode(Mood?.self, from: try await fetch(request(url("moods", me: true))))
-    }
-
-    static func sendPhoto(jpeg: Data) async throws {
-        var req = try request(url("photos", from: true))
-        req.httpMethod = "POST"
-        req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-        req.httpBody = jpeg
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body))
         _ = try await fetch(req)
+    }
+
+    static func inbox() async throws -> [Envelope] { try decoder.decode([Envelope].self, from: try await call("inbox")) }
+
+    static func ackInbox(_ ids: [String]) async throws {
+        struct Ack: Encodable { let ids: [String] }
+        _ = try await send("inbox/ack", json: Ack(ids: ids))
+    }
+
+    private static func send(_ path: String, method: String = "POST", json: some Encodable) async throws -> Data {
+        var req = try request(url(path, me: true))
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        req.httpBody = try encoder.encode(json)
+        return try await fetch(req)
     }
 
     /// Photos from the partner not opened yet.
@@ -160,7 +233,7 @@ enum API {
 
     private static var name: String { sharedDefaults.string(forKey: "name") ?? "" }
 
-    private static func url(_ path: String, me: Bool = false, from: Bool = false) throws -> URL {
+    private static func url(_ path: String, me: Bool = false, from: Bool = false, extra: [URLQueryItem] = []) throws -> URL {
         let server = (sharedDefaults.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespaces)
         guard let base = URL(string: server), base.scheme != nil, !name.isEmpty else {
             throw Failure(errorDescription: "Set the server and your name first.")
@@ -168,6 +241,7 @@ enum API {
         var url = base.appending(path: path)
         if me { url.append(queryItems: [URLQueryItem(name: "me", value: name)]) }
         if from { url.append(queryItems: [URLQueryItem(name: "from", value: name)]) }
+        if !extra.isEmpty { url.append(queryItems: extra) }
         return url
     }
 
@@ -182,6 +256,6 @@ enum API {
 
     private static func check(_ result: (Data, URLResponse)) throws {
         guard let http = result.1 as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else { return }
-        throw Failure(errorDescription: String(data: result.0, encoding: .utf8) ?? "Server error \(http.statusCode)")
+        throw Failure(errorDescription: String(data: result.0, encoding: .utf8) ?? "Server error \(http.statusCode)", status: http.statusCode)
     }
 }

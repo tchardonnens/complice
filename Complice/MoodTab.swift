@@ -11,6 +11,9 @@ struct MoodTab: View {
                 if model.connectionProblem != nil {
                     Section { ConnectionNotice() }
                 }
+                if model.security?.identityChanged == true {
+                    Section { IdentityChangedNotice() }
+                }
 
                 Section {
                     if let partner = model.partner {

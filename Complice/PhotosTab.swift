@@ -26,6 +26,7 @@ struct PhotosTab: View {
                         if model.connectionProblem != nil {
                             ServiceNotice { ConnectionNotice() }
                         }
+                        IdentityChangedNotice().padding(.vertical, 6)
                         if model.canAskForNotifications || model.notificationsDenied {
                             NotificationNotice()
                         }
@@ -176,7 +177,15 @@ private struct ChatHeader: View {
                 .background(LinearGradient(colors: [.ink, .plum], startPoint: .topLeading, endPoint: .bottomTrailing), in: .circle)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
-                Text(model.partnerName.capitalized).font(.headline)
+                HStack(spacing: 4) {
+                    Text(model.partnerName.capitalized).font(.headline)
+                    if model.security?.verified == true {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("Safety number verified")
+                    }
+                }
                 if let mood = model.partner {
                     Text("\(mood.mood) \(moodLabel(mood.mood))")
                         .font(.caption)

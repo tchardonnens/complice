@@ -77,7 +77,7 @@ private struct ShareView: View {
         sending = true
         defer { sending = false }
         do {
-            try await API.sendPhoto(jpeg: jpeg)
+            try await SecureChannel.sendPhoto(jpeg)
             done()
         } catch {
             status = error.localizedDescription

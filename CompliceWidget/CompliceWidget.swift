@@ -19,9 +19,11 @@ struct Provider: TimelineProvider {
     // shortcut: polls every 15 min (WidgetKit's budget), upgrade to APNs widget pushes for instant moods.
     func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
         Task {
-            async let mood = try? API.partnerMood()
-            async let photos = try? API.pendingPhotos()
-            let entry = Entry(date: .now, mood: await mood ?? nil, newPhotos: await photos?.count ?? 0)
+            // Moods arrive end-to-end encrypted: decrypt what's waiting (same lock as the app).
+            _ = try? await SecureChannel.receive()
+            let mood = (try? SecureChannel.status())?.partnerMood
+            let photos = try? await API.pendingPhotos()
+            let entry = Entry(date: .now, mood: mood, newPhotos: photos?.count ?? 0)
             completion(Timeline(entries: [entry], policy: .after(.now.addingTimeInterval(15 * 60))))
         }
     }
