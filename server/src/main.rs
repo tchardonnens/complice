@@ -49,7 +49,7 @@ struct Photo {
     play: bool,
     #[serde(default)]
     save: Save,
-    // shortcut: always true; app builds before 2611270100 decrypt only photos marked `e2e`. Remove once both phones run a newer build.
+    // shortcut: always true; app builds before 2611270045 decrypt only photos marked `e2e`. Remove once both phones run a newer build.
     #[serde(default)]
     e2e: bool,
 }
