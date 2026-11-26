@@ -1,6 +1,8 @@
 import SwiftUI
 
-let defaultServer = "https://complice.taild63b70.ts.net"
+let defaultServer = "https://complice.thomascdnns.com"
+/// Where the server lived while it was reachable only over Tailscale; saved settings move off it.
+let tailnetServer = "https://complice.taild63b70.ts.net"
 
 /// First launch: who you are and which couple you belong to. Saved only on "Get Started".
 struct OnboardingView: View {

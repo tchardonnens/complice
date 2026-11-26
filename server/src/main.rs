@@ -8,15 +8,19 @@
 //! directory (/keys) and a queue of ciphertext messages (/inbox) it cannot read. Photos marked `e2e`
 //! arrive already encrypted and are stored and returned as-is; their keys travel inside /inbox
 //! messages. Older photos (not `e2e`) are still sealed with OpenBao transit.
+//!
+//! The server is public, so with SIGNUPS=closed it only answers couple codes it already knows:
+//! nobody can make up a code to store files here. Set SIGNUPS=open while a new couple joins.
 
 use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path, Query, State,
+        DefaultBodyLimit, Path, Query, Request, State,
     },
     http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -234,6 +238,8 @@ struct App {
     apns_topic: String,
     /// Carries the couple code of every change; each /events socket forwards only its own couple's.
     events: broadcast::Sender<String>,
+    /// False with SIGNUPS=closed: only couple codes already in the store are served.
+    signups_open: bool,
 }
 
 type Error = (StatusCode, &'static str);
@@ -257,7 +263,8 @@ async fn main() {
         Err(_) => panic!("set BAO_ADDR (or DEV_PLAINTEXT=1 for local development)"),
     };
     let apns_topic = env::var("APNS_TOPIC").unwrap_or_else(|_| "com.tchardonnens.complice".into());
-    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic, events: broadcast::channel(64).0 });
+    let app = Arc::new(App { store: Mutex::new(Store::default()), path, photos_dir, bao, apns_jwt: Mutex::new(None), apns_topic, events: broadcast::channel(64).0, signups_open: env::var("SIGNUPS").as_deref() != Ok("closed") });
+    println!("signups {}", if app.signups_open { "open" } else { "closed" });
 
     // A corrupt or undecryptable file panics instead of being silently replaced by an empty store.
     if let Ok(bytes) = fs::read(&app.path) {
@@ -296,6 +303,7 @@ async fn main() {
         .route("/health", get(|| async { "ok" }))
         // The app sends JPEGs of at most 2048 px, well under this.
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), signup_gate))
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
@@ -639,7 +647,7 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }
 }
 
 async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<String>, code: String) {
-    // Pings keep idle proxies (Tailscale) from dropping the connection and reveal dead clients.
+    // Pings keep idle proxies (Cloudflare cuts WebSockets silent for 100 s) from dropping the connection and reveal dead clients.
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     loop {
         tokio::select! {
@@ -789,6 +797,23 @@ fn couple_code(headers: &HeaderMap) -> Result<&str, Error> {
         return Err((StatusCode::UNAUTHORIZED, "couple code must be 16-64 letters, digits, - or _"));
     }
     Ok(code)
+}
+
+/// Turns away unknown couple codes while sign-ups are closed, before any handler runs. Requests
+/// without a well-formed code pass through: /health needs none, and handlers reject the rest.
+async fn signup_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    if !app.signups_open {
+        if let Ok(code) = couple_code(request.headers()) {
+            if !admits(&*app.store.lock().await, code, false) {
+                return (StatusCode::FORBIDDEN, "unknown couple code").into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
+fn admits(store: &Store, code: &str, signups_open: bool) -> bool {
+    signups_open || !members(store, code).is_empty()
 }
 
 fn check_name(name: &str) -> Result<(), Error> {
@@ -1030,6 +1055,15 @@ mod tests {
         assert!(couple_code(&h).is_err());
         h.insert(header::AUTHORIZATION, "Bearer abcdefgh-12345678".parse().unwrap());
         assert_eq!(couple_code(&h).unwrap(), "abcdefgh-12345678");
+    }
+
+    #[test]
+    fn closed_signups_admit_only_known_codes() {
+        let mut s = Store::default();
+        record(&mut s, "known-code-1234", entry("ana", "😊")).unwrap();
+        assert!(admits(&s, "known-code-1234", false));
+        assert!(!admits(&s, "made-up-code-5678", false));
+        assert!(admits(&s, "made-up-code-5678", true));
     }
 
     #[test]

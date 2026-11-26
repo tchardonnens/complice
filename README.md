@@ -37,7 +37,9 @@ most two names. In production the data file is encrypted with OpenBao transit ke
 ## Deploy
 
 Build the image on the Mac, load it into k3s, and pin it in `k8s-cluster/apps/complice.yaml`; Flux rolls it out to
-https://complice.taild63b70.ts.net (tailnet-only: both phones need Tailscale on).
+https://complice.thomascdnns.com (public, behind Cloudflare). Production runs with `SIGNUPS=closed`: only couple codes
+already on the server are answered, so nobody else can store files there. To let a new couple join, set
+`SIGNUPS=open` until both phones have connected, then close it again.
 
 ```sh
 T=sha-$(git log -1 --format=%h --abbrev=7 -- server)

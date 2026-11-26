@@ -4,7 +4,7 @@ import UserNotifications
 import WidgetKit
 
 /// Everything both tabs show, loaded from the server. Errors from a refresh show inline (they're
-/// usually "Tailscale is off"); errors from something the user just did show as an alert.
+/// usually no connection); errors from something the user just did show as an alert.
 @MainActor @Observable
 final class AppModel {
     var partner: Mood?
@@ -248,9 +248,9 @@ final class AppModel {
     }
 
     private func describe(_ error: Error) -> String {
-        let offline: Set<URLError.Code> = [.cannotFindHost, .cannotConnectToHost, .timedOut, .notConnectedToInternet, .networkConnectionLost]
+        let offline: Set<URLError.Code> = [.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .timedOut, .notConnectedToInternet, .networkConnectionLost]
         if let error = error as? URLError, offline.contains(error.code) {
-            return "Can't reach Complice. Check that Tailscale is connected."
+            return "Can't reach Complice. Check your internet connection."
         }
         return error.localizedDescription
     }

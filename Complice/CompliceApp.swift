@@ -5,6 +5,11 @@ import UserNotifications
 struct CompliceApp: App {
     @UIApplicationDelegateAdaptor private var delegate: AppDelegate
 
+    init() {
+        // The server is public now; the share extension reads the same setting once the app has run.
+        if sharedDefaults.string(forKey: "server") == tailnetServer { sharedDefaults.set(defaultServer, forKey: "server") }
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView().tint(.ink)
