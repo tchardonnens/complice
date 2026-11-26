@@ -40,7 +40,7 @@ struct MoodTab: View {
                             .font(.system(size: emojiFieldSize))
                             .multilineTextAlignment(.center)
                             .frame(width: 56, height: 56)
-                            .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 12))
+                            .background(Color(.tertiarySystemFill), in: .circle)
                             .onChange(of: emoji) { _, typed in
                                 let kept = lastEmoji(typed)
                                 if kept != typed { emoji = kept }
@@ -145,9 +145,9 @@ private struct MoodButton: View {
                     .foregroundStyle(.primary)
             }
             .frame(maxWidth: .infinity, minHeight: 80)
-            .background(isCurrent ? Color.ink.opacity(0.18) : Color(.tertiarySystemFill), in: .rect(cornerRadius: 14))
+            .background(isCurrent ? Color.ink.opacity(0.18) : Color(.tertiarySystemFill), in: .rect(cornerRadius: 22, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14).strokeBorder(Color.ink, lineWidth: 2).opacity(isCurrent ? 1 : 0)
+                RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.ink, lineWidth: 2).opacity(isCurrent ? 1 : 0)
             }
             .animation(AppModel.motion, value: isCurrent)
         }

@@ -89,7 +89,7 @@ struct OnboardingView: View {
                 } label: {
                     Text("Get Started").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground))
                 .controlSize(.large)
                 .disabled(!ready)
                 .padding()

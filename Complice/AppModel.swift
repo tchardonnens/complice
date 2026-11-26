@@ -272,6 +272,6 @@ struct SettingsButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Button("Settings", systemImage: "gearshape") { model.showSettings = true }
+        Button("Settings", systemImage: "gearshape.circle") { model.showSettings = true }
     }
 }

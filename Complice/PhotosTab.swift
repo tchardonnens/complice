@@ -110,12 +110,12 @@ struct PhotosTab: View {
     private var composer: some View {
         HStack(spacing: 10) {
             Button { showLibrary = true } label: {
-                Image(systemName: "paperclip").font(.title3).frame(width: 36, height: 36)
+                Image(systemName: "photo.circle.fill").font(.system(size: 34)).frame(width: 40, height: 40)
             }
             .accessibilityLabel("Choose from Library")
             Button { showLibrary = true } label: {
                 HStack {
-                    Image(systemName: model.playOn ? "dice" : "eye")
+                    Image(systemName: model.playOn ? "infinity" : "eye")
                         .foregroundStyle(.secondary)
                         .contentTransition(.symbolEffect(.replace))
                     Text(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
@@ -125,13 +125,13 @@ struct PhotosTab: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .overlay(Rectangle().strokeBorder(Color.primary, lineWidth: 1))
+                .overlay(Capsule().strokeBorder(Color.primary, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(model.playOn ? "Send a Play Mood photo" : "Send a view-once photo")
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
-                    Image(systemName: "camera.fill").font(.title3).frame(width: 36, height: 36)
+                    Image(systemName: "camera.circle.fill").font(.system(size: 34)).frame(width: 40, height: 40)
                 }
                 .accessibilityLabel("Take Photo")
             }
@@ -160,7 +160,7 @@ private struct ServiceNotice<Content: View>: View {
             .multilineTextAlignment(.center)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: .rect(cornerRadius: 14))
+            .background(.ultraThinMaterial, in: .rect(cornerRadius: 22, style: .continuous))
             .frame(maxWidth: 300)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
@@ -206,10 +206,10 @@ private struct NotificationNotice: View {
                     .foregroundStyle(.secondary)
                 if model.notificationsDenied {
                     Button("Open Settings") { openURL(URL(string: UIApplication.openNotificationSettingsURLString)!) }
-                        .buttonStyle(.borderedProminent).controlSize(.small)
+                        .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground)).controlSize(.small)
                 } else {
                     Button("Turn On Notifications") { Task { await model.enableNotifications() } }
-                        .buttonStyle(.borderedProminent).controlSize(.small)
+                        .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground)).controlSize(.small)
                 }
             }
         }
@@ -225,7 +225,7 @@ private struct PlayMoodMenu: View {
         Menu {
             Section(subtitle) { actions }
         } label: {
-            Label("Play Mood", systemImage: model.playOn ? "dice.fill" : "dice")
+            Label("Play Mood", systemImage: model.playOn ? "infinity.circle.fill" : "infinity.circle")
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.pulse, isActive: model.play.state == "requested")
         }
@@ -254,16 +254,17 @@ private struct PlayMoodMenu: View {
         case "requested" where invitedByMe:
             Button("Cancel Invitation") { Task { await model.stopPlay() } }
         case "requested":
-            Button("Join", systemImage: "checkmark") { Task { await model.startPlay() } }
-            Button("Decline", systemImage: "xmark") { Task { await model.stopPlay() } }
+            Button("Join", systemImage: "checkmark.circle") { Task { await model.startPlay() } }
+            Button("Decline", systemImage: "xmark.circle") { Task { await model.stopPlay() } }
         default:
-            Button("Invite \(model.partnerName)", systemImage: "dice") { Task { await model.startPlay() } }
+            Button("Invite \(model.partnerName)", systemImage: "infinity.circle") { Task { await model.startPlay() } }
         }
     }
 }
 
-/// Side of every photo square.
+/// Side and corner radius of every photo tile.
 private let tileSide: CGFloat = 260
+private let tileRadius: CGFloat = 28
 
 /// One photo as a big square: mine filled black (white in dark mode), theirs outlined. While Play
 /// Mood is on, a Play Mood photo I've opened shows its preview, so it can be seen at a glance.
@@ -285,7 +286,7 @@ private struct PhotoTile: View {
             VStack(alignment: mine ? .trailing : .leading, spacing: 6) {
                 Button { Task { await open() } } label: { square }
                     .buttonStyle(.plain)
-                    .disabled(!canOpen)
+                    .allowsHitTesting(canOpen) // not .disabled: that would dim the tile to grey
                     .accessibilityLabel(accessibilityText)
                     .accessibilityHint(canOpen ? (isPlay ? "Opens the photo" : "Opens the photo. It can be viewed only once.") : "")
                 if isPlay && model.playOn { saveRow }
@@ -310,7 +311,7 @@ private struct PhotoTile: View {
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: icon)
-                        .font(.system(size: 40, weight: .light))
+                        .font(.system(size: 52, weight: .light))
                         .contentTransition(.symbolEffect(.replace))
                     Text(caption).font(.footnote.weight(.medium))
                 }
@@ -319,19 +320,18 @@ private struct PhotoTile: View {
         }
         .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
         .frame(width: tileSide, height: tileSide)
-        .clipped()
-        .overlay { Rectangle().strokeBorder(Color.primary, lineWidth: 1) }
+        .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: tileRadius, style: .continuous).strokeBorder(Color.primary, lineWidth: 1) }
         .overlay(alignment: .topLeading) {
-            if isPlay { badge(Image(systemName: "dice.fill")) }
+            if isPlay { badge(Image(systemName: "infinity")) }
         }
         .overlay(alignment: .bottomTrailing) { badge(meta) }
-        .contentShape(.rect)
+        .contentShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
     }
 
     private var icon: String {
-        if mine { return isPlay ? "dice" : "photo" }
-        if !canOpen { return "eye.slash" }
-        return isPlay ? "dice" : "eye"
+        if mine { return photo.openedAt == nil ? "paperplane.circle" : "checkmark.circle" }
+        return canOpen ? "eye.circle" : "eye.slash.circle"
     }
 
     private var caption: String {
@@ -367,8 +367,9 @@ private struct PhotoTile: View {
             .foregroundStyle(mine ? Color.primary : Color(.systemBackground))
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(mine ? Color(.systemBackground) : Color.primary)
-            .padding(8)
+            .padding(.horizontal, 2)
+            .background(mine ? Color(.systemBackground) : Color.primary, in: .capsule)
+            .padding(12)
             .accessibilityHidden(true)
     }
 
@@ -377,34 +378,34 @@ private struct PhotoTile: View {
         Group {
             switch (mine, photo.save ?? "none") {
             case (false, "none"):
-                Button("Ask to Save", systemImage: "square.and.arrow.down") { Task { await model.requestSave(photo) } }
+                Button("Ask to Save", systemImage: "arrow.down.circle") { Task { await model.requestSave(photo) } }
                     .buttonStyle(.bordered)
             case (false, "requested"):
-                Label("Save requested", systemImage: "hourglass").foregroundStyle(.secondary)
+                Label("Save requested", systemImage: "hourglass.circle").foregroundStyle(.secondary)
             case (false, "approved"):
-                Button("Save to Photos", systemImage: "square.and.arrow.down.fill") { Task { await model.saveToPhotos(photo) } }
-                    .buttonStyle(.borderedProminent)
+                Button("Save to Photos", systemImage: "arrow.down.circle.fill") { Task { await model.saveToPhotos(photo) } }
+                    .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground)) // white label would vanish on a white (dark mode) button
             case (false, "denied"):
-                Label("\(photo.from) would rather you didn't save it", systemImage: "hand.raised").foregroundStyle(.secondary)
+                Label("\(photo.from) would rather you didn't save it", systemImage: "hand.raised.circle").foregroundStyle(.secondary)
             case (true, "requested"):
                 HStack {
                     Text("\(model.partnerName) asks to save it").font(.footnote.weight(.semibold))
                     Button("Allow") { Task { await model.answerSave(photo, allow: true) } }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground))
                     Button("Decline") { Task { await model.answerSave(photo, allow: false) } }
                         .buttonStyle(.bordered)
                 }
             case (true, "approved"):
-                Label("\(model.partnerName) can save it", systemImage: "checkmark").foregroundStyle(.secondary)
+                Label("\(model.partnerName) can save it", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             case (true, "denied"):
-                Label("You declined saving", systemImage: "hand.raised").foregroundStyle(.secondary)
+                Label("You declined saving", systemImage: "hand.raised.circle").foregroundStyle(.secondary)
             default:
                 EmptyView()
             }
         }
         .font(.footnote)
         .controlSize(.small)
-        .buttonBorderShape(.roundedRectangle(radius: 0))
+        .buttonBorderShape(.capsule)
     }
 }
 
@@ -427,7 +428,7 @@ private struct UploadTile: View {
                 .foregroundStyle(.white)
             }
             .frame(width: tileSide, height: tileSide)
-            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
             .grayscale(1)
         }
         .padding(.top, 10)

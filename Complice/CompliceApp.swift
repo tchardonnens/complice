@@ -29,14 +29,18 @@ struct RootView: View {
 struct MainView: View {
     @State private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
+    /// Reopens on the last tab; `-tab 1` at launch opens Photos (for Simulator screenshots).
+    @AppStorage("tab") private var tab = 0
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             MoodTab()
-                .tabItem { Label("Mood", systemImage: "heart") }
+                .tabItem { Label("Mood", systemImage: "heart.circle") }
+                .tag(0)
             PhotosTab()
-                .tabItem { Label("Photos", systemImage: "photo.on.rectangle.angled") }
+                .tabItem { Label("Photos", systemImage: "photo.circle") }
                 .badge(model.unopened)
+                .tag(1)
         }
         .environment(model)
         // Live only while active: leaving the foreground cancels the task, which closes the socket.
