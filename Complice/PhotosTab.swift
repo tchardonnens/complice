@@ -62,12 +62,6 @@ struct PhotosTab: View {
                             NotificationNotice()
                         }
                         let entries = entries
-                        if entries.isEmpty && model.uploads.isEmpty {
-                            ServiceNotice {
-                                Text("Nothing here yet. Messages and photos vanish 30 seconds after they're seen; in Play Mood they stay until it ends.")
-                            }
-                            .padding(.top, 40)
-                        }
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                             let previous = index > 0 ? entries[index - 1] : nil
                             if previous.map({ !Calendar.current.isDate($0.at, inSameDayAs: entry.at) }) ?? true {
@@ -157,7 +151,7 @@ struct PhotosTab: View {
     private var composer: some View {
         HStack(spacing: 10) {
             Button { showLibrary = true } label: {
-                Image("ph.image").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
+                Image("ph.image").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
             }
             .accessibilityLabel("Choose from Library")
             TextField("Message", text: $draft, axis: .vertical)
@@ -165,23 +159,23 @@ struct PhotosTab: View {
                 .focused($typing)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                .frame(minHeight: 44)
+                .glass(.rect(cornerRadius: 22, style: .continuous))
             if !trimmedDraft.isEmpty {
                 Button { send() } label: {
-                    Image("ph.paper-plane-tilt").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
+                    Image("ph.paper-plane-tilt").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
                 }
                 .accessibilityLabel("Send")
                 .transition(.scale.combined(with: .opacity))
             } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
-                    Image("ph.camera").resizable().frame(width: 28, height: 28).frame(width: 40, height: 40)
+                    Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
                 }
                 .accessibilityLabel("Take Photo")
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.bar)
         .animation(AppModel.motion, value: trimmedDraft.isEmpty)
     }
 
@@ -198,6 +192,17 @@ struct PhotosTab: View {
         let replayable = photo.play == true && model.playOn
         if let image = await model.open(photo) {
             viewing = Viewing(image: image, from: photo.from, replayable: replayable)
+        }
+    }
+}
+
+private extension View {
+    /// Liquid Glass on iOS 26, frosted material on earlier versions.
+    @ViewBuilder func glass(_ shape: some Shape) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(.regular.interactive(), in: shape)
+        } else {
+            background(.ultraThinMaterial, in: shape)
         }
     }
 }
