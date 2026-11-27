@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -139,7 +140,7 @@ enum API {
     /// Uploads a photo already encrypted on this phone, under an id this phone chose (its key went
     /// to the partner through Signal first, so the photo never arrives without it).
     static func sendPhoto(sealed: Data, id: String) async throws {
-        var req = try request(url("photos", from: true, extra: [URLQueryItem(name: "id", value: id)]))
+        var req = try request(url("photos", extra: [URLQueryItem(name: "id", value: id)]))
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.httpBody = sealed
@@ -159,7 +160,7 @@ enum API {
 
     static func sendEnvelope(kind: UInt8, body: String, message: Bool) async throws {
         struct New: Encodable { let kind: UInt8; let body: String; let message: Bool }
-        var req = try request(url("inbox", from: true))
+        var req = try request(url("inbox"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message))
@@ -174,7 +175,7 @@ enum API {
     }
 
     private static func send(_ path: String, method: String = "POST", json: some Encodable) async throws -> Data {
-        var req = try request(url(path, me: true))
+        var req = try request(url(path))
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encoder = JSONEncoder()
@@ -185,12 +186,12 @@ enum API {
 
     /// Photos from the partner not opened yet.
     static func pendingPhotos() async throws -> [PhotoInfo] {
-        try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos", me: true))))
+        try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos"))))
     }
 
     /// Fetches the photo; the server deletes it in the same call, so this works once.
     static func openPhoto(_ id: String) async throws -> Data {
-        var req = try request(url("photos/\(id)/open", me: true))
+        var req = try request(url("photos/\(id)/open"))
         req.httpMethod = "POST"
         req.cachePolicy = .reloadIgnoringLocalCacheData
         return try await fetch(req)
@@ -198,19 +199,38 @@ enum API {
 
     /// Where the server pushes "new photo" notifications for me. `sandbox` for Xcode (debug) installs.
     static func registerDevice(token: String, sandbox: Bool) async throws {
-        struct Body: Encodable { let name: String; let token: String; let sandbox: Bool }
+        struct Body: Encodable { let token: String; let sandbox: Bool }
         var req = try request(url("devices"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(Body(name: name, token: token, sandbox: sandbox))
+        req.httpBody = try JSONEncoder().encode(Body(token: token, sandbox: sandbox))
         _ = try await fetch(req)
     }
 
     /// The /events WebSocket: a "changed" frame whenever the couple's moods or photos change.
     static func eventsRequest() throws -> URLRequest {
-        var comps = URLComponents(url: try url("events", me: true), resolvingAgainstBaseURL: false)!
+        var comps = URLComponents(url: try url("events"), resolvingAgainstBaseURL: false)!
         comps.scheme = comps.scheme == "http" ? "ws" : "wss"
-        return try request(comps.url!)
+        return try signed(URLRequest(url: comps.url!))
+    }
+
+    /// Joins the couple with the code from setup or a partner's invite, registering this phone's
+    /// key. The only request that carries a code; all others are signed.
+    static func pair(publicKey: Data) async throws {
+        struct Body: Encodable { let name: String; let key: String }
+        let code = (sharedDefaults.string(forKey: "code") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var req = URLRequest(url: try url("pair"))
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(name: name, key: publicKey.base64EncodedString()))
+        try check(try await URLSession.shared.data(for: req))
+    }
+
+    /// A one-time code for my partner's new phone; it replaces their old one.
+    static func invite() async throws -> String {
+        struct Invite: Decodable { let code: String }
+        return try decoder.decode(Invite.self, from: try await call("invite", method: "POST")).code
     }
 
     /// Both directions, oldest first.
@@ -235,7 +255,7 @@ enum API {
     }
 
     private static func call(_ path: String, method: String = "GET", extra: [URLQueryItem] = []) async throws -> Data {
-        var url = try url(path, me: true)
+        var url = try url(path)
         url.append(queryItems: extra)
         var req = try request(url)
         req.httpMethod = method
@@ -250,31 +270,39 @@ enum API {
     }()
 
     private static func fetch(_ req: URLRequest) async throws -> Data {
-        let result = try await URLSession.shared.data(for: req)
+        let result = try await URLSession.shared.data(for: try signed(req))
         try check(result)
         return result.0
     }
 
     private static var name: String { sharedDefaults.string(forKey: "name") ?? "" }
 
-    private static func url(_ path: String, me: Bool = false, from: Bool = false, extra: [URLQueryItem] = []) throws -> URL {
+    private static func url(_ path: String, extra: [URLQueryItem] = []) throws -> URL {
         let server = (sharedDefaults.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespaces)
         guard let base = URL(string: server), base.scheme != nil, !name.isEmpty else {
             throw Failure(errorDescription: "Set the server and your name first.")
         }
         var url = base.appending(path: path)
-        if me { url.append(queryItems: [URLQueryItem(name: "me", value: name)]) }
-        if from { url.append(queryItems: [URLQueryItem(name: "from", value: name)]) }
         if !extra.isEmpty { url.append(queryItems: extra) }
         return url
     }
 
-    /// The couple code goes in a header so it never lands in URLs or access logs.
-    private static func request(_ url: URL) throws -> URLRequest {
-        let code = sharedDefaults.string(forKey: "code") ?? ""
-        guard code.count >= 16 else { throw Failure(errorDescription: "The couple code needs at least 16 characters.") }
-        var req = URLRequest(url: url)
-        req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
+    private static func request(_ url: URL) -> URLRequest { URLRequest(url: url) }
+
+    /// Signs the method, path and query, the time, and the body's SHA-256 with this phone's key:
+    /// the server knows from the signature which of the two of us is asking.
+    private static func signed(_ req: URLRequest) throws -> URLRequest {
+        var req = req
+        guard let url = req.url else { return req }
+        let key = try SecureChannel.deviceKey()
+        var path = url.path(percentEncoded: true)
+        if let query = url.query(percentEncoded: true) { path += "?" + query }
+        let time = String(Int(Date.now.timeIntervalSince1970))
+        let body = SHA256.hash(data: req.httpBody ?? Data()).map { String(format: "%02x", $0) }.joined()
+        let message = "\(req.httpMethod ?? "GET")\n\(path)\n\(time)\n\(body)"
+        req.setValue(key.publicKey.rawRepresentation.base64EncodedString(), forHTTPHeaderField: "X-Complice-Key")
+        req.setValue(time, forHTTPHeaderField: "X-Complice-Time")
+        req.setValue(try key.signature(for: Data(message.utf8)).base64EncodedString(), forHTTPHeaderField: "X-Complice-Signature")
         return req
     }
 

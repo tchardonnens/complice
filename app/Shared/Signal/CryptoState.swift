@@ -29,6 +29,8 @@ struct CryptoState: Codable {
     var partnerMood: Mood?
     /// Both directions, oldest first. Optional so state saved before messages existed still decodes.
     var messages: [ChatMessage]?
+    /// The key that signs this phone's requests to the server; nil until first used.
+    var device: DeviceKey?
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
     static func generate() throws -> CryptoState {
@@ -82,6 +84,12 @@ struct CryptoState: Codable {
         processed.append(id)
         if processed.count > 500 { processed.removeFirst(processed.count - 500) }
     }
+}
+
+/// This phone's Ed25519 key with the server (raw private key), and whether it has joined the couple.
+struct DeviceKey: Codable {
+    var key: Data
+    var paired = false
 }
 
 /// libsignal's store protocols over a `CryptoState`. Complice has exactly one partner and one

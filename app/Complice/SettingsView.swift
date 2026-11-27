@@ -109,25 +109,49 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var confirmLeave = false
+    @State private var invite: String?
     @Environment(AppModel.self) private var model
+
+    /// Set once the partner's phone has joined; until then the setup code is what they need.
+    private var partner: String? { model.security?.partner }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("You") {
-                    TextField("Name", text: $name)
-                        .textContentType(.givenName)
+                Section {
+                    LabeledContent("Name", value: name)
+                } footer: {
+                    Text("Your partner sees this name. It's set when your phone joins.")
                 }
 
-                Section {
-                    Text(code)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                    ShareLink("Send Code to Partner", item: code)
-                } header: {
-                    Text("Couple Code")
-                } footer: {
-                    Text("You and your partner use the same code. Keep it private: anyone with it can join your couple.")
+                if let partner {
+                    Section {
+                        if let invite {
+                            Text(invite)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                            ShareLink("Send Invite to \(partner)", item: invite)
+                        } else {
+                            Button("New Invite for \(partner)'s Phone") {
+                                Task { invite = await model.makeInvite() }
+                            }
+                        }
+                    } header: {
+                        Text("Partner's Phone")
+                    } footer: {
+                        Text("If \(partner) reinstalls Complice or gets a new phone, send them a new invite. It works once, within a day, and replaces their old phone.")
+                    }
+                } else {
+                    Section {
+                        Text(code)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                        ShareLink("Send Code to Partner", item: code)
+                    } header: {
+                        Text("Couple Code")
+                    } footer: {
+                        Text("Your partner chooses Join Partner and pastes it. It stops working once they've joined.")
+                    }
                 }
 
                 Section {
@@ -179,10 +203,11 @@ struct SettingsView: View {
             .confirmationDialog("Leave this couple?", isPresented: $confirmLeave, titleVisibility: .visible) {
                 Button("Leave Couple", role: .destructive) {
                     dismiss()
+                    try? SecureChannel.reset()
                     code = ""
                 }
             } message: {
-                Text("You'll need your partner's code to rejoin.")
+                Text("This phone forgets its keys and your conversation. To rejoin, you'll need a new invite from your partner.")
             }
         }
     }

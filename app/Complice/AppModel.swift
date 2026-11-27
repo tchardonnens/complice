@@ -211,6 +211,11 @@ final class AppModel {
         }
     }
 
+    /// A one-time code for the partner's new phone, or nil (with an alert) if the server said no.
+    func makeInvite() async -> String? {
+        do { return try await API.invite() } catch { alert = describe(error); return nil }
+    }
+
     /// Shows the message at once; takes it back and keeps the text in the field if sending fails.
     func sendMessage(_ text: String) async -> Bool {
         let pending = ChatMessage(from: me, text: text, at: .now, play: playOn)

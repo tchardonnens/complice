@@ -3,8 +3,9 @@
 Rust (axum) relay for the Complice app: key directory, encrypted message queues, sealed photos,
 Play Mood state, push notifications. State is one JSON file plus a folder of photos.
 
-The server holds nothing it can read: messages, moods and photos are encrypted on the phones,
-and couples are stored under the SHA-256 of their code, so the data file isn't a login either.
+The server holds nothing it can read: messages, moods and photos are encrypted on the phones.
+It holds nothing that works as a login either: phones sign requests with keys that never leave
+them, and pending codes are stored only as SHA-256.
 
 ```sh
 cd server
@@ -21,10 +22,10 @@ cargo test
 | `PHOTOS` | `photos` | Folder for sealed photos. |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY` | unset | The APNs signing key (`APNS_KEY` is the .p8 PEM). Without all three, push notifications are off. |
 | `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic: the app's bundle id. |
-| `SIGNUPS` | `open` | `closed` answers only couple codes already on the server. |
+| `SIGNUPS` | `open` | `closed`: a code the server doesn't know starts nothing. Invites and pending setup codes still work. |
 
-Production runs with `SIGNUPS=closed`, so nobody can make up a code to store files on the public server.
-To let a new couple join, set `SIGNUPS=open` until both phones have connected, then close it again.
+Production runs with `SIGNUPS=closed`, so nobody can start a couple on the public server. To let a new
+couple set up, set `SIGNUPS=open` until their first phone has joined, then close it again.
 
 ## Deploy
 

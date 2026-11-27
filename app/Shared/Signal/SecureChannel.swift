@@ -57,10 +57,44 @@ enum SecureChannel {
         return result
     }
 
+    // MARK: This phone with the server
+
+    nonisolated(unsafe) private static var cachedDeviceKey: (URL, Curve25519.Signing.PrivateKey)?
+
+    /// The Ed25519 key that signs every request, made on first use. It never leaves the phone; the
+    /// server knows the phone (and so who is asking) by its public half.
+    static func deviceKey() throws -> Curve25519.Signing.PrivateKey {
+        if let (url, key) = cachedDeviceKey, url == stateURL { return key }
+        let key = try withState { store in
+            if let raw = store.state.device?.key { return try Curve25519.Signing.PrivateKey(rawRepresentation: raw) }
+            let key = Curve25519.Signing.PrivateKey()
+            store.state.device = DeviceKey(key: key.rawRepresentation)
+            return key
+        }
+        cachedDeviceKey = (stateURL, key)
+        return key
+    }
+
+    /// Joins the couple with the code from setup (or a partner's invite), once per device key.
+    static func pairIfNeeded() async throws {
+        let key = try deviceKey()
+        guard try !withState({ $0.state.device?.paired == true }) else { return }
+        try await API.pair(publicKey: key.publicKey.rawRepresentation)
+        try withState { $0.state.device?.paired = true }
+    }
+
+    /// Forgets this phone's keys and conversation, as a reinstall would.
+    static func reset() throws {
+        cachedDeviceKey = nil
+        try? FileManager.default.removeItem(at: stateURL)
+    }
+
     // MARK: Keys
 
-    /// Publishes this phone's public keys once, and tops up one-time prekeys when they run low.
+    /// Pairs if needed, publishes this phone's public keys once, and tops up one-time prekeys
+    /// when they run low.
     static func publishKeys() async throws {
+        try await pairIfNeeded()
         let bundle: KeyBundle? = try withState { store in
             guard !store.state.published else { return nil }
             let identity = try IdentityKeyPair(bytes: store.state.identity)

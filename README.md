@@ -12,13 +12,18 @@ The two sides share nothing but the HTTP API below. Each side builds, tests and 
 
 ## How they talk
 
-Every request carries the couple's code as `Authorization: Bearer <code>`. A code holds at most two names.
+A couple is two phones. Each phone joins once with a code (`/pair`) and registers its own Ed25519 key, which
+never leaves it; every other request is signed with that key, so the server knows which of the two is asking.
+The setup code stops working once both phones have joined. If a phone is lost or reinstalled, the partner
+creates a one-time invite in Settings (`/invite`) that replaces it.
+
 Everything a person writes is end-to-end encrypted on the phones with the Signal Protocol
 ([libsignal](https://github.com/signalapp/libsignal): PQXDH key agreement and the Double Ratchet).
 The server relays and stores ciphertext it can't read.
 
 | Endpoint | Purpose |
 | --- | --- |
+| `/pair`, `/invite` | Joining a phone to a couple; one-time invites for a replacement phone. |
 | `/keys` | Key directory: each phone's identity key, signed prekey, Kyber prekey and one-time prekeys. |
 | `/inbox` | A queue of Signal messages per person: moods, chat messages and photo keys. Kept until acknowledged, since the ratchet can't skip a lost message. |
 | `/photos` | Photos, each sealed on the phone with its own AES-256-GCM key; the key travels through `/inbox` first. |

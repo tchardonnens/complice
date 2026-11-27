@@ -77,8 +77,11 @@ final class EndToEndTests: XCTestCase {
         XCTAssertEqual(tomSees, bellaSees)
         XCTAssertEqual(tomSees.count, 60)
 
-        // Bella reinstalls: a new identity. Tom's phone refuses it until he accepts.
-        try FileManager.default.removeItem(at: SecureChannel.stateURL)
+        // Bella reinstalls: a new phone key and a new identity. The setup code is used up, so Tom
+        // invites her new phone; his phone refuses the new identity until he accepts it.
+        try SecureChannel.reset()
+        be("Tom"); let invite = try await API.invite()
+        be("Bella"); sharedDefaults.set(invite, forKey: "code")
         try await SecureChannel.publishKeys()
         try await SecureChannel.send(.mood(Mood(from: "Bella", mood: "🤗", note: "new phone", at: .now)))
 

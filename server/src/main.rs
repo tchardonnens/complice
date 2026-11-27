@@ -1,5 +1,7 @@
-//! Complice relay. A couple is a shared secret code sent as `Authorization: Bearer <code>`; at most
-//! two names per code, and only the code's SHA-256 is stored.
+//! Complice relay for couples: two phones each. A phone joins with a code (/pair) and registers its
+//! own Ed25519 key; every later request is signed with that key, which tells the server who is
+//! asking. Codes are single-purpose: the setup code stops working once both phones have joined,
+//! and an invite (/invite) replaces a partner's lost phone once.
 //!
 //! Everything the two people say to each other is end-to-end encrypted on the phones (Signal
 //! Protocol, libsignal): the server is a key directory (/keys), a queue of ciphertext messages
@@ -9,8 +11,8 @@
 //! A new photo or message pushes the partner, an opened photo pushes the sender. While an app is
 //! open it holds a WebSocket on /events and refreshes whenever its couple changes.
 //!
-//! The server is public, so with SIGNUPS=closed it only answers couple codes it already knows:
-//! nobody can make up a code to store files here. Set SIGNUPS=open while a new couple joins.
+//! The server is public, so with SIGNUPS=closed a code it doesn't know starts nothing: nobody can
+//! make up a couple to store files here. Set SIGNUPS=open while a new couple sets up.
 
 use axum::{
     body::Bytes,
@@ -22,11 +24,12 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use base64::{prelude::BASE64_STANDARD, Engine};
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -143,10 +146,11 @@ struct Ack {
 
 const MAX_PREKEYS: usize = 100;
 const MAX_QUEUE: usize = 1000;
+/// The app sends JPEGs of at most 2048 px, well under this.
+const MAX_BODY: usize = 10 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Answer {
-    me: String,
     allow: bool,
 }
 
@@ -162,28 +166,27 @@ struct Device {
 
 #[derive(Deserialize)]
 struct NewDevice {
-    name: String,
     token: String,
     sandbox: bool,
 }
 
 #[derive(Deserialize)]
-struct Me {
-    me: String,
-}
-
-#[derive(Deserialize)]
-struct Sender {
-    from: String,
+struct Upload {
     /// The sender picks the id, so the photo's key can reach the partner before the photo does.
     id: Option<String>,
 }
 
-/// Everything persisted, as one JSON file. Every map is keyed by the couple's id: the SHA-256 of
-/// its code, so the file holds nothing that works as a login. All fields are required, so a file
-/// that isn't a Complice store fails to load instead of starting empty.
+/// Everything persisted, as one JSON file, keyed by couple id. Phones prove who they are with keys
+/// that never leave them, so nothing here works as a login. The fields without a default are
+/// required, so a file that isn't a Complice store fails to load instead of starting empty.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Store {
+    /// couple -> name -> that phone's Ed25519 public key (base64)
+    #[serde(default)]
+    members: HashMap<String, HashMap<String, String>>,
+    /// SHA-256 of a code -> the couple it joins
+    #[serde(default)]
+    invites: HashMap<String, Invite>,
     /// couple -> photos, oldest first; opened ones stay as records
     photos: HashMap<String, Vec<Photo>>,
     /// couple -> name -> push device
@@ -229,7 +232,15 @@ async fn main() {
     let apns_topic = env::var("APNS_TOPIC").unwrap_or_else(|_| "com.tchardonnens.complice".into());
     // A corrupt file stops the server instead of being silently replaced by an empty store.
     let store = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).expect("the data file is not a Complice store"),
+        Ok(bytes) => {
+            let mut store: Store = serde_json::from_slice(&bytes).expect("the data file is not a Complice store");
+            // shortcut: couples from before pairing are keyed by their code's SHA-256, so that code pairs their
+            // two known names once. Delete once every couple has two paired phones.
+            for couple in store.keys.keys().filter(|c| store.members.get(*c).is_none_or(|m| m.len() < 2)) {
+                store.invites.entry(couple.clone()).or_insert(Invite { couple: couple.clone(), by: None, expires: None });
+            }
+            store
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
         Err(e) => panic!("could not read the data file: {e}"),
     };
@@ -263,10 +274,11 @@ async fn main() {
         .route("/photos/{id}/save-request", post(request_save))
         .route("/photos/{id}/save-answer", post(answer_save))
         .route("/photos/{id}/open", post(open_photo))
+        .route("/pair", post(pair_phone))
+        .route("/invite", post(invite))
         .route("/health", get(|| async { "ok" }))
-        // The app sends JPEGs of at most 2048 px, well under this.
-        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(app.clone(), signup_gate))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
@@ -276,15 +288,10 @@ async fn main() {
 
 /// Body: the photo, already encrypted on the sender's phone; its key travels through /inbox.
 /// Answers the new photo's id.
-async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from, id: chosen }): Query<Sender>, body: Bytes) -> Result<(StatusCode, Json<Value>), Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&from)?;
-    let from = from.trim().to_string();
+async fn send_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Query(Upload { id: chosen }): Query<Upload>, body: Bytes) -> Result<(StatusCode, Json<Value>), Error> {
+    let (code, from) = (member.couple.as_str(), member.name.clone());
     if body.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty photo"));
-    }
-    if is_full(&*app.store.lock().await, code, &from) {
-        return Err((StatusCode::CONFLICT, FULL));
     }
     let mut store = app.store.lock().await;
     let id = match chosen {
@@ -307,18 +314,14 @@ async fn send_photo(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sende
 }
 
 /// The app calls this on every launch; it's a no-op unless the token or environment changed.
-async fn register_device(State(app): State<Arc<App>>, headers: HeaderMap, Json(d): Json<NewDevice>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&d.name)?;
+async fn register_device(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(d): Json<NewDevice>) -> Result<StatusCode, Error> {
+    let code = member.couple.as_str();
     if !(32..=200).contains(&d.token.len()) || !d.token.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err((StatusCode::BAD_REQUEST, "invalid device token"));
     }
-    let name = d.name.trim().to_string();
+    let name = member.name.clone();
     let device = Device { token: d.token, sandbox: d.sandbox };
     let mut store = app.store.lock().await;
-    if is_full(&store, code, &name) {
-        return Err((StatusCode::CONFLICT, FULL));
-    }
     let devices = store.devices.entry(code.into()).or_default();
     if devices.get(&name) == Some(&device) {
         return Ok(StatusCode::NO_CONTENT);
@@ -331,23 +334,21 @@ async fn register_device(State(app): State<Arc<App>>, headers: HeaderMap, Json(d
 }
 
 /// Photos the partner sent that I haven't opened yet, oldest first.
-async fn pending_photos(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn pending_photos(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Photo>>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
-    Ok(Json(waiting_for(&store, code, me.trim())))
+    Ok(Json(waiting_for(&store, code, me)))
 }
 
 /// Returns the photo once and deletes its bytes: a second open is a 404.
-async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<impl IntoResponse, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<impl IntoResponse, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
     let list = store.photos.get_mut(code).ok_or(gone)?;
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
-    let i = list.iter().position(|p| p.id == id && can_open(p, me.trim(), play_on)).ok_or(gone)?;
+    let i = list.iter().position(|p| p.id == id && can_open(p, me, play_on)).ok_or(gone)?;
     let path = app.photo_path(&id);
     let photo = fs::read(&path).map_err(|e| {
         eprintln!("photo read failed: {e}");
@@ -360,7 +361,7 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
         app.save(&store).await?;
         app.changed(code);
         let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
-        app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me.trim()));
+        app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me));
     }
     if !replayable {
         let _ = fs::remove_file(&path);
@@ -370,26 +371,21 @@ async fn open_photo(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
 
 /// Publishes (or replaces, after a reinstall) my phone's public keys. A replaced identity key makes
 /// my partner's app stop and ask them to verify the new safety number.
-async fn publish_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(bundle): Json<KeyBundle>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn publish_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(bundle): Json<KeyBundle>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     check_bundle(&bundle)?;
-    let me = me.trim().to_string();
+    let me = me.to_string();
     let mut store = app.store.lock().await;
-    if is_full(&store, code, &me) {
-        return Err((StatusCode::CONFLICT, FULL));
-    }
     store.keys.entry(code.into()).or_default().insert(me, bundle);
     app.save(&store).await?;
     app.changed(code);
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn add_prekeys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(more): Json<Vec<OneTimeKey>>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn add_prekeys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(more): Json<Vec<OneTimeKey>>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
-    let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(me.trim())).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
+    let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(me)).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
     bundle.prekeys.extend(more);
     let excess = bundle.prekeys.len().saturating_sub(MAX_PREKEYS);
     bundle.prekeys.drain(..excess);
@@ -398,12 +394,11 @@ async fn add_prekeys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me {
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn partner_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<PartnerKeys>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn partner_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<PartnerKeys>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
     let none = (StatusCode::NOT_FOUND, "your partner hasn't set up encryption yet");
-    let name = partner_name(&store, code, me.trim()).ok_or(none)?;
+    let name = partner_name(&store, code, me).ok_or(none)?;
     let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(&name)).ok_or(none)?;
     let handed = take_bundle(bundle);
     app.save(&store).await?;
@@ -411,19 +406,16 @@ async fn partner_keys(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me 
 }
 
 /// Whether my keys are published and how many one-time prekeys remain (the app tops them up).
-async fn key_count(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Value>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn key_count(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
-    let mine = store.keys.get(code).and_then(|k| k.get(me.trim()));
+    let mine = store.keys.get(code).and_then(|k| k.get(me));
     Ok(Json(json!({ "published": mine.is_some(), "prekeys": mine.map_or(0, |b| b.prekeys.len()) })))
 }
 
 /// Queues a ciphertext for my partner. The server can't read it; order is kept per recipient.
-async fn send_envelope(State(app): State<Arc<App>>, headers: HeaderMap, Query(Sender { from, .. }): Query<Sender>, Json(e): Json<NewEnvelope>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&from)?;
-    let from = from.trim().to_string();
+async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(e): Json<NewEnvelope>) -> Result<StatusCode, Error> {
+    let (code, from) = (member.couple.as_str(), member.name.clone());
     if !matches!(e.kind, 2 | 3) || e.body.is_empty() || e.body.len() > 64 * 1024 {
         return Err((StatusCode::BAD_REQUEST, "malformed message"));
     }
@@ -444,19 +436,17 @@ async fn send_envelope(State(app): State<Arc<App>>, headers: HeaderMap, Query(Se
 }
 
 /// Ciphertexts waiting for me, oldest first. They stay until I acknowledge them.
-async fn read_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Envelope>>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn read_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Envelope>>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
-    Ok(Json(store.inbox.get(code).and_then(|i| i.get(me.trim())).cloned().unwrap_or_default()))
+    Ok(Json(store.inbox.get(code).and_then(|i| i.get(me)).cloned().unwrap_or_default()))
 }
 
 /// Deletes the ciphertexts I've processed. Acknowledging an id twice is harmless.
-async fn ack_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, Json(Ack { ids }): Json<Ack>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn ack_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(Ack { ids }): Json<Ack>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
-    if let Some(queue) = store.inbox.get_mut(code).and_then(|i| i.get_mut(me.trim())) {
+    if let Some(queue) = store.inbox.get_mut(code).and_then(|i| i.get_mut(me)) {
         queue.retain(|e| !ids.contains(&e.id));
         app.save(&store).await?;
     }
@@ -464,27 +454,21 @@ async fn ack_inbox(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { m
 }
 
 /// Every photo of the couple, both directions, oldest first: the app shows them as a conversation.
-async fn photo_thread(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Vec<Photo>>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn photo_thread(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Photo>>, Error> {
+    let code = member.couple.as_str();
     Ok(Json(app.store.lock().await.photos.get(code).cloned().unwrap_or_default()))
 }
 
-async fn get_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
+async fn get_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
+    let code = member.couple.as_str();
     Ok(Json(app.store.lock().await.play.get(code).cloned().unwrap_or_default()))
 }
 
 /// "I want Play Mood": invites the partner, or starts it if the partner already invited me.
-async fn start_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
-    let me = me.trim().to_string();
+async fn start_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let me = me.to_string();
     let mut store = app.store.lock().await;
-    if is_full(&store, code, &me) {
-        return Err((StatusCode::CONFLICT, FULL));
-    }
     let play = store.play.entry(code.into()).or_default();
     let change = want_play(play, &me, now());
     let state = play.clone();
@@ -500,10 +484,9 @@ async fn start_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { 
 }
 
 /// Ends Play Mood, or cancels or declines an invitation. Either partner can, alone.
-async fn stop_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>) -> Result<Json<Play>, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
-    let me = me.trim().to_string();
+async fn stop_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let me = me.to_string();
     let mut store = app.store.lock().await;
     let Some(mut play) = store.play.remove(code) else { return Ok(Json(Play::Off)) };
     let body = match &play {
@@ -525,10 +508,9 @@ async fn stop_play(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { m
 }
 
 /// The receiver asks the sender to keep a Play Mood photo.
-async fn request_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Me { me }): Query<Me>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
-    let me = me.trim().to_string();
+async fn request_save(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let me = me.to_string();
     let mut store = app.store.lock().await;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from != me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
@@ -548,10 +530,9 @@ async fn request_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id):
 }
 
 /// The sender allows or declines a save request.
-async fn answer_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Query(Answer { me, allow }): Query<Answer>) -> Result<StatusCode, Error> {
-    let code = &couple_code(&headers)?;
-    check_name(&me)?;
-    let me = me.trim().to_string();
+async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(Answer { allow }): Query<Answer>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let me = me.to_string();
     let mut store = app.store.lock().await;
     let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from == me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
     if photo.save != Save::Requested {
@@ -567,9 +548,8 @@ async fn answer_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
 
 /// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
 /// the app refreshes. Frames carry no content; the app fetches it through the normal endpoints.
-async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Query(Me { me }): Query<Me>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
-    let code = couple_code(&headers)?.to_string();
-    check_name(&me)?;
+async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
+    let code = member.couple.clone();
     let rx = app.events.subscribe();
     Ok(ws.on_upgrade(move |socket| forward_changes(socket, rx, code)))
 }
@@ -690,36 +670,162 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
-/// The couple's id: the SHA-256 of the code in `Authorization: Bearer <code>`, in hex. Only the id
-/// is ever stored, so the data file can't be used to sign in as anyone.
-fn couple_code(headers: &HeaderMap) -> Result<String, Error> {
-    let code = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let ok = (16..=64).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !ok {
-        return Err((StatusCode::UNAUTHORIZED, "couple code must be 16-64 letters, digits, - or _"));
-    }
-    Ok(Sha256::digest(code).iter().map(|b| format!("{b:02x}")).collect())
+/// Who's asking, proven by the request's signature. Handlers take it as `Extension<Member>`.
+#[derive(Clone, Debug, PartialEq)]
+struct Member {
+    couple: String,
+    name: String,
 }
 
-/// Turns away unknown couple codes while sign-ups are closed, before any handler runs. Requests
-/// without a well-formed code pass through: /health needs none, and handlers reject the rest.
-async fn signup_gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    if !app.signups_open {
-        if let Ok(code) = couple_code(request.headers()) {
-            if !admits(&*app.store.lock().await, &code, false) {
-                return (StatusCode::FORBIDDEN, "unknown couple code").into_response();
-            }
-        }
+const OUTDATED: &str = "This version of Complice is out of date. Update it from TestFlight.";
+
+/// Every request except /health and /pair is signed by the phone's own Ed25519 key: the
+/// signature covers the method, path and query, a timestamp, and a hash of the body.
+async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    if matches!(request.uri().path(), "/health" | "/pair") {
+        return next.run(request).await;
     }
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request too large").into_response();
+    };
+    let path = parts.uri.path_and_query().map_or("", |p| p.as_str());
+    let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let signed = (header("x-complice-key"), header("x-complice-time"), header("x-complice-signature"));
+    let (Some(key), Some(time), Some(signature)) = signed else {
+        return (StatusCode::UNAUTHORIZED, OUTDATED).into_response();
+    };
+    let member = match verify(&*app.store.lock().await, parts.method.as_str(), path, body.as_ref(), key, time, signature, now()) {
+        Ok(member) => member,
+        Err(e) => return e.into_response(),
+    };
+    let mut request = Request::from_parts(parts, body.into());
+    request.extensions_mut().insert(member);
     next.run(request).await
 }
 
-fn admits(store: &Store, code: &str, signups_open: bool) -> bool {
-    signups_open || !members(store, code).is_empty()
+/// What the phone signs. Within the 5 minutes a timestamp is accepted, a captured request could
+/// be replayed; TLS (and Cloudflare, which terminates it) stand between the phone and anyone trying.
+fn signed_message(method: &str, path: &str, time: &str, body: &[u8]) -> String {
+    format!("{method}\n{path}\n{time}\n{}", hex(&Sha256::digest(body)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify(store: &Store, method: &str, path: &str, body: &[u8], key: &str, time: &str, signature: &str, now: u64) -> Result<Member, Error> {
+    let at: u64 = time.parse().map_err(|_| (StatusCode::UNAUTHORIZED, "bad timestamp"))?;
+    if now.abs_diff(at) > 300 {
+        return Err((StatusCode::UNAUTHORIZED, "this phone's clock is more than 5 minutes off"));
+    }
+    let member = find_member(store, key).ok_or((StatusCode::UNAUTHORIZED, "this phone isn't paired: open Complice to pair it"))?;
+    let bad = (StatusCode::UNAUTHORIZED, "bad signature");
+    let public: [u8; 32] = BASE64_STANDARD.decode(key).ok().and_then(|k| k.try_into().ok()).ok_or(bad)?;
+    let signature: [u8; 64] = BASE64_STANDARD.decode(signature).ok().and_then(|s| s.try_into().ok()).ok_or(bad)?;
+    let public = ed25519_dalek::VerifyingKey::from_bytes(&public).map_err(|_| bad)?;
+    public
+        .verify_strict(signed_message(method, path, time, body).as_bytes(), &ed25519_dalek::Signature::from_bytes(&signature))
+        .map_err(|_| bad)?;
+    Ok(member)
+}
+
+// shortcut: scans every couple per request; fine for a handful of couples, index by key if that grows.
+fn find_member(store: &Store, key: &str) -> Option<Member> {
+    store.members.iter().find_map(|(couple, names)| {
+        names.iter().find(|(_, k)| *k == key).map(|(name, _)| Member { couple: couple.clone(), name: name.clone() })
+    })
+}
+
+#[derive(Deserialize)]
+struct Pairing {
+    name: String,
+    /// The phone's Ed25519 public key, base64; every later request is signed with it.
+    key: String,
+}
+
+/// Joins a phone to a couple with a code: `Authorization: Bearer <code>`. The code that starts a
+/// couple works until the partner has joined; an invite (see /invite) works once, for a day.
+/// Pairing the same key again is harmless.
+async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Json<Pairing>) -> Result<StatusCode, Error> {
+    let code = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if !(16..=64).contains(&code.len()) {
+        return Err((StatusCode::UNAUTHORIZED, "the code must be 16-64 characters"));
+    }
+    check_name(&p.name)?;
+    if BASE64_STANDARD.decode(&p.key).map_or(true, |k| k.len() != 32) {
+        return Err((StatusCode::BAD_REQUEST, "malformed key"));
+    }
+    let mut store = app.store.lock().await;
+    let couple = pair(&mut store, &hex(&Sha256::digest(code)), p.name.trim(), &p.key, app.signups_open, now())?;
+    app.save(&store).await?;
+    app.changed(&couple);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A one-time code for the partner's new phone (a reinstall loses the old phone's key). Whoever
+/// joins with it replaces the partner; the inviter stays.
+async fn invite(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
+    let code = hex(&random::<16>());
+    let mut store = app.store.lock().await;
+    let invite = Invite { couple: member.couple, by: Some(member.name), expires: Some(now() + 24 * 3600) };
+    store.invites.insert(hex(&Sha256::digest(&code)), invite);
+    app.save(&store).await?;
+    Ok(Json(json!({ "code": code })))
+}
+
+/// A code that lets a phone join a couple, stored as the SHA-256 of the code.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Invite {
+    couple: String,
+    /// Who made it, for an invite that replaces their partner's phone; None for a new couple's code.
+    by: Option<String>,
+    expires: Option<u64>,
+}
+
+const INVALID_CODE: &str = "this code doesn't work (any more): ask your partner for a new invite in Settings";
+
+/// The pairing rules; returns the couple the phone is now in.
+fn pair(store: &mut Store, code: &str, name: &str, key: &str, signups_open: bool, now: u64) -> Result<String, Error> {
+    if let Some(member) = find_member(store, key) {
+        return Ok(member.couple);
+    }
+    store.invites.retain(|_, i| i.expires.is_none_or(|at| at > now));
+    let couple = match store.invites.get(code).cloned() {
+        None if signups_open => {
+            let couple = hex(&random::<16>());
+            store.invites.insert(code.into(), Invite { couple: couple.clone(), by: None, expires: None });
+            couple
+        }
+        None => return Err((StatusCode::FORBIDDEN, INVALID_CODE)),
+        Some(Invite { couple, by: Some(by), .. }) => {
+            if by == name {
+                return Err((StatusCode::CONFLICT, "choose a different name from your partner's"));
+            }
+            // The partner's old phone is gone: its key, Signal keys, push token and queue go with it.
+            for gone in members(store, &couple).into_iter().filter(|n| *n != by).map(str::to_owned).collect::<Vec<_>>() {
+                store.members.get_mut(&couple).map(|m| m.remove(&gone));
+                store.keys.get_mut(&couple).map(|m| m.remove(&gone));
+                store.devices.get_mut(&couple).map(|m| m.remove(&gone));
+                store.inbox.get_mut(&couple).map(|m| m.remove(&gone));
+            }
+            couple
+        }
+        Some(Invite { couple, by: None, .. }) => {
+            let names = members(store, &couple);
+            if names.len() >= 2 && !names.contains(name) {
+                return Err((StatusCode::CONFLICT, "this couple already has two people"));
+            }
+            if store.members.get(&couple).is_some_and(|m| m.contains_key(name)) {
+                return Err((StatusCode::CONFLICT, INVALID_CODE));
+            }
+            couple
+        }
+    };
+    let joined = store.members.entry(couple.clone()).or_default();
+    joined.insert(name.into(), key.into());
+    // Both phones are in: no code opens this couple any more.
+    if joined.len() >= 2 {
+        store.invites.retain(|_, i| i.couple != couple);
+    }
+    Ok(couple)
 }
 
 fn check_name(name: &str) -> Result<(), Error> {
@@ -729,16 +835,21 @@ fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-const FULL: &str = "this couple code already has two people";
-
-/// Everyone in the couple: whoever published Signal keys.
-fn members<'a>(store: &'a Store, code: &str) -> BTreeSet<&'a str> {
-    store.keys.get(code).into_iter().flat_map(|m| m.keys()).map(String::as_str).collect()
+/// Everyone in the couple: paired phones, and whoever published Signal keys before pairing existed.
+fn members<'a>(store: &'a Store, couple: &str) -> BTreeSet<&'a str> {
+    let paired = store.members.get(couple).into_iter().flat_map(|m| m.keys());
+    let by_keys = store.keys.get(couple).into_iter().flat_map(|m| m.keys());
+    paired.chain(by_keys).map(String::as_str).collect()
 }
 
-fn is_full(store: &Store, code: &str, name: &str) -> bool {
-    let members = members(store, code);
-    members.len() >= 2 && !members.contains(name)
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("no system randomness");
+    bytes
 }
 
 fn partner_name(store: &Store, code: &str, me: &str) -> Option<String> {
@@ -846,14 +957,71 @@ mod tests {
         KeyBundle { registration_id: 7, identity_key: "aWQ=".into(), signed_prekey: k(1), kyber_prekey: k(2), prekeys: (0..prekeys).map(|id| OneTimeKey { id, key: "b3Rr".into() }).collect() }
     }
 
+    fn names(store: &Store, couple: &str) -> Vec<String> {
+        members(store, couple).into_iter().map(str::to_owned).collect()
+    }
+
     #[test]
-    fn publishing_keys_joins_the_couple_and_counts_toward_two() {
+    fn a_code_pairs_two_phones_then_stops_working() {
         let mut s = Store::default();
-        s.keys.entry("c".into()).or_default().insert("tom".into(), bundle(0));
-        assert_eq!(partner_name(&s, "c", "bella"), Some("tom".into()));
-        s.keys.get_mut("c").unwrap().insert("bella".into(), bundle(0));
-        assert!(is_full(&s, "c", "eve"));
-        assert!(!is_full(&s, "c", "tom"));
+        assert_eq!(pair(&mut s, "code", "tom", "k-tom", false, 0), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "signups closed: no new couples");
+        let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        assert_eq!(pair(&mut s, "code", "tom", "k-tom", false, 0), Ok(couple.clone()), "pairing again is harmless");
+        assert_eq!(pair(&mut s, "code", "tom", "k-other", false, 0).unwrap_err().0, StatusCode::CONFLICT, "nobody else can take Tom's name");
+        assert_eq!(pair(&mut s, "code", "bella", "k-bella", false, 0), Ok(couple.clone()));
+        assert!(s.invites.is_empty(), "both phones are in: the code is forgotten");
+        assert_eq!(pair(&mut s, "code", "eve", "k-eve", false, 0), Err((StatusCode::FORBIDDEN, INVALID_CODE)));
+        assert_eq!(find_member(&s, "k-bella"), Some(Member { couple, name: "bella".into() }));
+    }
+
+    #[test]
+    fn an_invite_replaces_the_partners_lost_phone_once_within_a_day() {
+        let mut s = Store::default();
+        let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        pair(&mut s, "code", "bella", "k-bella", true, 0).unwrap();
+        s.keys.entry(couple.clone()).or_default().insert("bella".into(), bundle(1));
+        s.invites.insert("invite".into(), Invite { couple: couple.clone(), by: Some("tom".into()), expires: Some(100) });
+        assert_eq!(pair(&mut s, "invite", "tom", "k-new", false, 50).unwrap_err().0, StatusCode::CONFLICT, "not under the inviter's name");
+        assert_eq!(pair(&mut s, "invite", "bella", "k-bella-new", false, 50), Ok(couple.clone()));
+        assert_eq!(find_member(&s, "k-bella"), None, "the old phone is out");
+        assert!(s.keys[&couple].get("bella").is_none(), "its Signal keys went with it");
+        assert_eq!(names(&s, &couple), ["bella", "tom"]);
+        assert_eq!(pair(&mut s, "invite", "eve", "k-eve", false, 60), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "used up");
+
+        s.invites.insert("late".into(), Invite { couple, by: Some("tom".into()), expires: Some(100) });
+        assert_eq!(pair(&mut s, "late", "bella", "k-3", false, 101), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "expired");
+    }
+
+    #[test]
+    fn a_couple_from_before_pairing_lets_only_its_two_names_in() {
+        let mut s = Store::default();
+        let legacy = hex(&Sha256::digest("old-code"));
+        s.keys.entry(legacy.clone()).or_default().insert("tom".into(), bundle(0));
+        s.keys.get_mut(&legacy).unwrap().insert("bella".into(), bundle(0));
+        s.invites.insert(legacy.clone(), Invite { couple: legacy.clone(), by: None, expires: None });
+        assert_eq!(pair(&mut s, &legacy, "eve", "k-eve", false, 0).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(pair(&mut s, &legacy, "tom", "k-tom", false, 0), Ok(legacy.clone()));
+        assert_eq!(pair(&mut s, &legacy, "bella", "k-bella", false, 0), Ok(legacy.clone()));
+        assert!(s.invites.is_empty());
+    }
+
+    #[test]
+    fn only_a_fresh_request_signed_by_a_paired_key_gets_through() {
+        let secret = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = BASE64_STANDARD.encode(secret.verifying_key().to_bytes());
+        let mut s = Store::default();
+        s.members.entry("c".into()).or_default().insert("tom".into(), key.clone());
+        let sign = |method: &str, path: &str, time: &str, body: &[u8]| {
+            use ed25519_dalek::Signer;
+            BASE64_STANDARD.encode(secret.sign(signed_message(method, path, time, body).as_bytes()).to_bytes())
+        };
+        let sig = sign("POST", "/inbox", "1000", b"{}");
+        assert_eq!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1010), Ok(Member { couple: "c".into(), name: "tom".into() }));
+        assert!(verify(&s, "POST", "/inbox", b"{\"x\":1}", &key, "1000", &sig, 1010).is_err(), "a changed body");
+        assert!(verify(&s, "POST", "/inbox/ack", b"{}", &key, "1000", &sig, 1010).is_err(), "a different path");
+        assert!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1400).is_err(), "too old");
+        let stranger = BASE64_STANDARD.encode(ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
+        assert!(verify(&s, "POST", "/inbox", b"{}", &stranger, "1000", &sig, 1010).is_err(), "an unpaired key");
     }
 
     #[test]
@@ -864,28 +1032,6 @@ mod tests {
         assert_eq!(take_bundle(&mut b).prekeys.len(), 0); // then only the signed and Kyber prekeys
         assert!(b.prekeys.is_empty());
         assert!(check_bundle(&bundle(MAX_PREKEYS as u32 + 1)).is_err());
-    }
-
-    #[test]
-    fn couple_code_comes_from_a_long_enough_bearer_header() {
-        let mut h = HeaderMap::new();
-        assert!(couple_code(&h).is_err());
-        h.insert(header::AUTHORIZATION, "Bearer short".parse().unwrap());
-        assert!(couple_code(&h).is_err());
-        h.insert(header::AUTHORIZATION, "Bearer abcdefgh-12345678".parse().unwrap());
-        let id = couple_code(&h).unwrap();
-        assert_eq!(id.len(), 64, "stored as a SHA-256 hex digest");
-        assert!(!id.contains("abcdefgh"), "the code itself is never stored");
-        assert_eq!(couple_code(&h).unwrap(), id, "the same code always maps to the same couple");
-    }
-
-    #[test]
-    fn closed_signups_admit_only_known_codes() {
-        let mut s = Store::default();
-        s.keys.entry("known-code-1234".into()).or_default().insert("ana".into(), bundle(0));
-        assert!(admits(&s, "known-code-1234", false));
-        assert!(!admits(&s, "made-up-code-5678", false));
-        assert!(admits(&s, "made-up-code-5678", true));
     }
 
     #[test]
