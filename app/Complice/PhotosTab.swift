@@ -107,9 +107,14 @@ struct PhotosTab: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { SettingsButton() }
+                ToolbarItem(placement: .principal) { PlayMoodTitle().animation(AppModel.motion, value: model.playOn) }
                 ToolbarItem(placement: .topBarTrailing) { PlayMoodMenu() }
             }
-            .tint(.primary)
+            .safeAreaInset(edge: .top, spacing: 0) { PlayInviteBanner() }
+            .background { PlayMoodBackdrop() }
+            .environment(\.playMood, model.playOn)
+            .tint(model.playOn ? Color.play : .primary)
+            .sensoryFeedback(.impact(weight: .medium), trigger: model.playOn) { _, on in on }
             .refreshable { await model.refresh() }
             .sensoryFeedback(.success, trigger: model.sentCount)
             .photosPicker(isPresented: $showLibrary, selection: $picked, matching: .images)
@@ -208,7 +213,9 @@ private extension View {
 }
 
 /// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
+/// In Play Mood, mine take its color and theirs a tint of it.
 private struct MessageBubble: View {
+    @Environment(\.playMood) private var playMood
     let message: ChatMessage
     let mine: Bool
 
@@ -216,10 +223,11 @@ private struct MessageBubble: View {
         HStack {
             if mine { Spacer(minLength: 60) }
             Text(message.text)
-                .foregroundStyle(mine ? Color(.systemBackground) : Color.primary)
+                .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .background(mine ? Color.primary : Color(.secondarySystemBackground), in: shape)
+                .background(fill, in: shape)
+                .animation(AppModel.motion, value: playMood)
                 .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
                     Text(message.at, format: .dateTime.hour().minute())
@@ -231,6 +239,15 @@ private struct MessageBubble: View {
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }
+
+    private var fill: Color {
+        switch (mine, playMood) {
+        case (true, true): .play
+        case (true, false): .primary
+        case (false, true): Color.play.opacity(0.14)
+        case (false, false): Color(.secondarySystemBackground)
+        }
+    }
 }
 
 /// Centered system notices between messages, like a chat app's service messages.

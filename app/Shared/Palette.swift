@@ -6,6 +6,8 @@ import UIKit
 extension Color {
     /// Accent: controls, links, selection. Black, or white in dark mode.
     static let ink = Color(light: 0x000000, dark: 0xFFFFFF)
+    /// Play Mood: the chat, its banner and its badge while it's on. White text keeps 4.5:1 on both.
+    static let play = Color(light: 0xC2185B, dark: 0xD63370)
 
     init(light: UInt32, dark: UInt32) {
         func rgb(_ hex: UInt32) -> UIColor {
@@ -18,4 +20,5 @@ extension Color {
 /// So `.foregroundStyle(.ink)`, `.background(.ink, in:)` and friends work like the system colors.
 extension ShapeStyle where Self == Color {
     static var ink: Color { Color.ink }
+    static var play: Color { Color.play }
 }
