@@ -39,6 +39,10 @@ enum SecureChannel {
     }()
 
     private static let context = NullContext()
+
+    /// Sends an envelope straight to the partner's phone instead of the server (the app's nearby
+    /// link); answers false when it can't, and the server takes it.
+    nonisolated(unsafe) static var direct: ((_ kind: UInt8, _ body: String) async -> Bool)?
     private static let refillBelow = 20
 
     // MARK: State, under the lock
@@ -134,6 +138,7 @@ enum SecureChannel {
             let message = try signalEncrypt(message: plaintext, for: partner, localAddress: me, sessionStore: store, identityStore: store, context: context)
             return (message.messageType.rawValue, message.serialize())
         }
+        if let direct, await direct(kind, body.base64EncodedString()) { return }
         var isMessage = false
         if case .message = payload { isMessage = true }
         try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: isMessage)
@@ -186,7 +191,23 @@ enum SecureChannel {
     static func receive() async throws -> Bool {
         let envelopes = try await API.inbox()
         guard !envelopes.isEmpty else { return false }
-        let (done, changed): ([String], Bool) = try withState { store in
+        let (done, changed) = try process(envelopes)
+        if !done.isEmpty { try await API.ackInbox(done) }
+        try? await sendReceipts() // queued again on failure, so the next receive retries
+        return changed
+    }
+
+    /// An envelope that came straight from the partner's phone; it's from whoever this phone knows
+    /// as the partner. Returns whether anything new arrived.
+    static func receiveDirect(_ envelope: Envelope) async throws -> Bool {
+        guard let partner = try withState({ $0.state.partnerName }) else { return false }
+        let (_, changed) = try process([Envelope(id: envelope.id, from: partner, at: envelope.at, kind: envelope.kind, body: envelope.body)])
+        try? await sendReceipts()
+        return changed
+    }
+
+    private static func process(_ envelopes: [Envelope]) throws -> (done: [String], changed: Bool) {
+        try withState { store in
             var done: [String] = [], changed = false
             for envelope in envelopes {
                 if store.state.processed.contains(envelope.id) { done.append(envelope.id); continue }
@@ -207,9 +228,6 @@ enum SecureChannel {
             }
             return (done, changed || store.state.pendingIdentity != nil)
         }
-        if !done.isEmpty { try await API.ackInbox(done) }
-        try? await sendReceipts() // queued again on failure, so the next receive retries
-        return changed
     }
 
     private static func decrypt(_ envelope: Envelope, _ store: StateStore) throws -> Data {
@@ -284,6 +302,20 @@ enum SecureChannel {
                 version: 2, localIdentifier: Data(myName.utf8), localKey: mine,
                 remoteIdentifier: Data(name.utf8), remoteKey: try IdentityKey(bytes: theirs).publicKey)
             return fingerprint.displayable.formatted
+        }
+    }
+
+    /// What the couple's two phones advertise to find each other nearby: from both identity keys,
+    /// which only they hold together with the server, and the day, so a passer-by can't follow it
+    /// from one day to the next. Nil before the partner's keys are known.
+    static func nearbyToken(now: Date = .now) throws -> String? {
+        try withState { store in
+            guard let partner = store.state.partnerIdentity else { return nil }
+            let mine = try IdentityKeyPair(bytes: store.state.identity).identityKey.serialize()
+            let keys = [mine, partner].sorted { $0.lexicographicallyPrecedes($1) }
+            let day = Int(now.timeIntervalSince1970 / 86400)
+            let digest = SHA256.hash(data: keys[0] + keys[1] + Data("complice-nearby-\(day)".utf8))
+            return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         }
     }
 

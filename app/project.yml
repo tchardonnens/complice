@@ -43,6 +43,10 @@ targets:
         UILaunchScreen: {}
         NSCameraUsageDescription: Complice uses the camera to take a view-once photo for your partner.
         NSPhotoLibraryAddUsageDescription: Complice saves a Play Mood photo to your library when its sender allows it.
+        # Nearby.swift: only while Complice can't reach the internet.
+        NSLocalNetworkUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
+        NSBluetoothAlwaysUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
+        NSBonjourServices: [_complice-near._tcp, _complice-near._udp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true # portrait-only; opts out of iPad multitasking, which App Store validation requires
         ITSAppUsesNonExemptEncryption: false

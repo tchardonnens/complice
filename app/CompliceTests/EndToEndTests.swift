@@ -67,6 +67,41 @@ final class EndToEndTests: XCTestCase {
         XCTAssertNotNil(try SecureChannel.status().photosOpened[p1])
     }
 
+    func testNearbyPhonesTalkWithoutTheServer() async throws {
+        be("Tom"); try await SecureChannel.publishKeys()
+        be("Bella"); try await SecureChannel.publishKeys()
+        be("Tom"); try await SecureChannel.send(.mood(Mood(from: "Tom", mood: "🥰", note: "", at: .now)))
+        be("Bella"); try await SecureChannel.receive()
+        let today = try XCTUnwrap(SecureChannel.nearbyToken())
+        be("Tom")
+        XCTAssertEqual(try SecureChannel.nearbyToken(), today, "both phones advertise the same token")
+        XCTAssertNotEqual(try SecureChannel.nearbyToken(now: .now + 86400), today, "and a new one every day")
+
+        // The radio between the two phones: whatever goes on it never reaches the server.
+        final class Radio { var air: [(kind: UInt8, body: String)] = [] }
+        let radio = Radio()
+        SecureChannel.direct = { kind, body in radio.air.append((kind, body)); return true }
+        defer { SecureChannel.direct = nil }
+        let land = { () async throws -> Bool in
+            let frame = radio.air.removeFirst()
+            return try await SecureChannel.receiveDirect(Envelope(id: "nearby-" + UUID().uuidString, from: "", at: .now, kind: frame.kind, body: frame.body))
+        }
+
+        be("Bella")
+        try await SecureChannel.sendMessage(ChatMessage(id: "n1", from: "Bella", text: "no signal here", at: .now))
+        XCTAssertEqual(radio.air.count, 1)
+        be("Tom")
+        let fromServer = try await SecureChannel.receive()
+        XCTAssertFalse(fromServer, "the server never had it")
+        let landed = try await land()
+        XCTAssertTrue(landed)
+        XCTAssertEqual(try SecureChannel.status().messages.last?.text, "no signal here")
+        XCTAssertEqual(radio.air.count, 1, "Tom's delivered receipt went straight back")
+        be("Bella")
+        _ = try await land()
+        XCTAssertNotNil(try SecureChannel.status().messages.first { $0.id == "n1" }?.deliveredAt)
+    }
+
     func testMoodsAndPhotosTravelEndToEndAndAChangedIdentityBlocksUntilAccepted() async throws {
         be("Tom"); try await SecureChannel.publishKeys()
         be("Bella"); try await SecureChannel.publishKeys()

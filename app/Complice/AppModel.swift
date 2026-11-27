@@ -17,7 +17,11 @@ final class AppModel {
     /// Text messages both ways, oldest first, kept on this phone only.
     var messages: [ChatMessage] = []
     var play = PlayState()
-    var connectionProblem: String?
+    /// Can't reach the server: meanwhile look for the partner's phone nearby; found, the banner offers it.
+    var connectionProblem: String? {
+        didSet { if connectionProblem == nil { nearby.stop() } else { nearby.start() } }
+    }
+    let nearby = Nearby()
     /// A retry is under way, from the banner's Retry button or because the network came back.
     var retrying = false
     /// Something the user just did that didn't go through (it's been undone on screen), in the
@@ -73,6 +77,8 @@ final class AppModel {
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
 
     init() {
+        nearby.onEnvelope = { [weak self] envelope in Task { await self?.receivedNearby(envelope) } }
+        SecureChannel.direct = { [nearby] kind, body in await nearby.send(kind: kind, body: body) }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
             Task { @MainActor in
@@ -179,6 +185,16 @@ final class AppModel {
         }
     }
 
+    /// Something from the partner's phone nearby: shown without the server.
+    private func receivedNearby(_ envelope: Envelope) async {
+        guard (try? await SecureChannel.receiveDirect(envelope)) == true, let status = try? SecureChannel.status() else { return }
+        show(status.messages, animation: Self.motion)
+        withAnimation(Self.motion) {
+            partner = status.partnerMood
+            security = status
+        }
+    }
+
     /// Tries the server again after a connection problem; the banner shows progress meanwhile.
     func retry() async {
         guard !retrying else { return }
@@ -190,6 +206,7 @@ final class AppModel {
     /// While the app is in the foreground: refresh now, then again whenever the server says the
     /// couple changed. Reconnects with backoff; returns when the calling task is cancelled.
     func stayLive() async {
+        defer { nearby.stop() } // iOS ends the link in the background anyway
         var backoff = 1.0
         while !Task.isCancelled {
             if let socket = try? URLSession.shared.webSocketTask(with: API.eventsRequest()) {

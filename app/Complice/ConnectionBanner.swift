@@ -13,11 +13,14 @@ struct ConnectionBanner: View {
     private enum Shown: Equatable {
         case failure(AppModel.Failure)
         case connection(String)
+        /// Offline, but the partner's phone is in range: offered, connecting, or connected.
+        case nearby(Nearby.State)
     }
 
     private var shown: Shown? {
         if let failure = model.failure { return .failure(failure) }
-        return model.connectionProblem.map(Shown.connection)
+        guard let problem = model.connectionProblem else { return nil }
+        return [.found, .connecting, .connected].contains(model.nearby.state) ? .nearby(model.nearby.state) : .connection(problem)
     }
 
     var body: some View {
@@ -34,6 +37,15 @@ struct ConnectionBanner: View {
                 banner(icon: "ph.wifi-slash", color: .orange, title: nil, detail: problem,
                        retry: { await model.retry() }, dismiss: nil)
                     .transition(transition)
+            case .nearby(let state):
+                let name = model.partnerName
+                banner(icon: "ph.bluetooth", color: .blue,
+                       title: state == .connected ? "Connected to \(name)'s phone" : "\(name)'s phone is nearby",
+                       detail: state == .connected ? "Messages go straight to it until you're back online. Photos wait for the internet."
+                                                   : "No internet, but your messages can go straight to it.",
+                       retry: nil, dismiss: nil,
+                       action: state == .connected ? nil : ("Connect", state == .connecting, { model.nearby.connect() }))
+                    .transition(transition)
             case nil:
                 EmptyView()
             }
@@ -46,7 +58,8 @@ struct ConnectionBanner: View {
     }
 
     private func banner(icon: String, color: Color, title: String?, detail: String,
-                        retry: (() async -> Void)?, dismiss: (() -> Void)?) -> some View {
+                        retry: (() async -> Void)?, dismiss: (() -> Void)?,
+                        action: (title: String, busy: Bool, run: () -> Void)? = nil) -> some View {
         HStack(spacing: 10) {
             Image(icon)
                 .resizable()
@@ -81,6 +94,20 @@ struct ConnectionBanner: View {
                 .tint(playMood ? .play : .primary)
                 .disabled(model.retrying)
                 .accessibilityLabel(model.retrying ? "Retrying" : "Retry")
+            }
+            if let action {
+                Button(action: action.run) {
+                    ZStack {
+                        Text(action.title).font(.footnote.weight(.semibold)).opacity(action.busy ? 0 : 1)
+                        if action.busy { ProgressView().controlSize(.mini) }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .tint(.blue)
+                .disabled(action.busy)
+                .accessibilityLabel(action.busy ? "Connecting" : action.title)
             }
             if let dismiss {
                 Button(action: dismiss) {
