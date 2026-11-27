@@ -171,6 +171,13 @@ struct NewDevice {
 }
 
 #[derive(Deserialize)]
+struct OpenQuery {
+    /// The phone already has the bytes (from GET /photos/{id}): only mark it opened.
+    #[serde(default)]
+    mark_only: bool,
+}
+
+#[derive(Deserialize)]
 struct Upload {
     /// The sender picks the id, so the photo's key can reach the partner before the photo does.
     id: Option<String>,
@@ -273,6 +280,7 @@ async fn main() {
         .route("/photos/thread", get(photo_thread))
         .route("/photos/{id}/save-request", post(request_save))
         .route("/photos/{id}/save-answer", post(answer_save))
+        .route("/photos/{id}", get(download_photo))
         .route("/photos/{id}/open", post(open_photo))
         .route("/pair", post(pair_phone))
         .route("/invite", post(invite))
@@ -340,8 +348,26 @@ async fn pending_photos(State(app): State<Arc<App>>, Extension(member): Extensio
     Ok(Json(waiting_for(&store, code, me)))
 }
 
-/// Returns the photo once and deletes its bytes: a second open is a 404.
-async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<impl IntoResponse, Error> {
+/// The sealed bytes of a photo I can open, without opening it, so the phone can have them ready
+/// before the tap. Still sealed: the key is only on the phones. Opening is POST /photos/{id}/open.
+async fn download_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<impl IntoResponse, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let store = app.store.lock().await;
+    let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
+    let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
+    let list = store.photos.get(code).ok_or(gone)?;
+    // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
+    list.iter().find(|p| p.id == id && can_open(p, me, play_on)).ok_or(gone)?;
+    let photo = fs::read(app.photo_path(&id)).map_err(|e| {
+        eprintln!("photo read failed: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
+    })?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], photo))
+}
+
+/// Marks the photo opened (telling the sender) and deletes its bytes: a second open is a 404.
+/// Returns the bytes too, unless `mark_only` (the phone downloaded them ahead of the tap).
+async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(OpenQuery { mark_only }): Query<OpenQuery>) -> Result<Response, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
@@ -350,10 +376,14 @@ async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
     let i = list.iter().position(|p| p.id == id && can_open(p, me, play_on)).ok_or(gone)?;
     let path = app.photo_path(&id);
-    let photo = fs::read(&path).map_err(|e| {
-        eprintln!("photo read failed: {e}");
-        (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
-    })?;
+    let photo = if mark_only {
+        vec![]
+    } else {
+        fs::read(&path).map_err(|e| {
+            eprintln!("photo read failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not read photo")
+        })?
+    };
     let sender = list[i].from.clone();
     let replayable = list[i].play && play_on;
     if list[i].opened_at.is_none() {
@@ -366,7 +396,10 @@ async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     if !replayable {
         let _ = fs::remove_file(&path);
     }
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], photo))
+    if mark_only {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], photo).into_response())
 }
 
 /// Publishes (or replaces, after a reinstall) my phone's public keys. A replaced identity key makes

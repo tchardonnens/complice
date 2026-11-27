@@ -313,6 +313,12 @@ enum SecureChannel {
         return try PhotoCrypto.open(try await API.openPhoto(photo.id), key: key)
     }
 
+    /// A photo downloaded ahead of the tap (still sealed), decrypted now that it's being opened.
+    static func openPhoto(_ photo: PhotoInfo, sealed: Data) async throws -> Data {
+        guard let key = try photoKey(photo.id) else { throw ChannelError.photoKeyMissing }
+        return try PhotoCrypto.open(sealed, key: key)
+    }
+
     /// Forgets keys of photos that can't be opened any more, so even this phone can't decrypt them.
     static func forgetPhotoKeys(_ ids: Set<String>) throws {
         guard !ids.isEmpty else { return }
