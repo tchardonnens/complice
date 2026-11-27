@@ -11,6 +11,12 @@ struct PhotosTab: View {
     @State private var picked: PhotosPickerItem?
     @State private var viewing: Viewing?
     @State private var draft = ""
+    /// The message being sent, drawn as a bubble over the field for one frame, so it can fly from
+    /// there into the conversation (see `send`).
+    @State private var flying: Flying?
+    /// The newest message that flew in from the field; it skips the usual slide-in.
+    @State private var landed: String?
+    @Namespace private var sendSpace
     /// Advances every second, so seen messages and opened photos disappear on time.
     @State private var now = Date.now
     @FocusState private var typing: Bool
@@ -46,12 +52,16 @@ struct PhotosTab: View {
 
     /// Moves the clock on; when that makes a photo disappear, it dissolves instead of blinking out.
     private func advanceClock() {
+        // Only when that changes something: moving `now` every second would rebuild the whole
+        // conversation every second, which made it stutter.
         let next = Date.now
-        if model.thread.contains(where: { isGone($0, at: next) && !isGone($0, at: now) }) {
-            withAnimation(AppModel.vanish) { now = next }
-        } else {
-            now = next
-        }
+        guard model.thread.contains(where: { isGone($0, at: next) && !isGone($0, at: now) }) else { return }
+        withAnimation(AppModel.vanish) { now = next }
+    }
+
+    struct Flying {
+        let id = UUID().uuidString
+        let text: String
     }
 
     struct Viewing: Identifiable {
@@ -82,10 +92,10 @@ struct PhotosTab: View {
                                     .id(entry.id)
                                     .transition(tileTransition(mine: photo.from == model.me))
                             case .message(let message):
-                                MessageBubble(message: message, mine: message.from == model.me)
+                                MessageBubble(message: message, mine: message.from == model.me, sendSpace: sendSpace)
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
-                                    .transition(tileTransition(mine: message.from == model.me))
+                                    .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
                             }
                         }
                         ForEach(model.uploads) { upload in
@@ -170,11 +180,12 @@ struct PhotosTab: View {
     }
 
     /// Tiles slide in from the bottom and dissolve when they vanish. An upload tile `vanishes: false`:
-    /// it just fades as the real photo takes its place.
-    private func tileTransition(mine: Bool, vanishes: Bool = true) -> AnyTransition {
+    /// it just fades as the real photo takes its place. A message that `flewIn` from the field is
+    /// already moved there by its matched geometry, so it appears as it is.
+    private func tileTransition(mine: Bool, vanishes: Bool = true, flewIn: Bool = false) -> AnyTransition {
         let anchor: UnitPoint = mine ? .bottomTrailing : .bottomLeading
         return reduceMotion ? .opacity : .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.9, anchor: anchor)).combined(with: .opacity),
+            insertion: flewIn ? .identity : .move(edge: .bottom).combined(with: .scale(scale: 0.9, anchor: anchor)).combined(with: .opacity),
             removal: vanishes ? .vanish(toward: mine ? .trailing : .leading) : .opacity
         )
     }
@@ -192,6 +203,15 @@ struct PhotosTab: View {
                 .padding(.vertical, 9)
                 .frame(minHeight: 44)
                 .glass(.rect(cornerRadius: 22, style: .continuous))
+                .overlay(alignment: .leading) {
+                    // Sits exactly over the typed text (same 14 pt inset), then flies to its place.
+                    if let flying {
+                        BubbleText(text: flying.text, mine: true)
+                            .matchedGeometryEffect(id: flying.id, in: sendSpace, properties: .position)
+                            .transition(.identity)
+                            .onAppear { Task { @MainActor in land() } } // next turn: after this frame is laid out
+                    }
+                }
             if !trimmedDraft.isEmpty {
                 Button { send() } label: {
                     Image("ph.paper-plane-tilt").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
@@ -212,11 +232,38 @@ struct PhotosTab: View {
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Sending happens in two frames. First the text is drawn as a bubble over the field, so
+    /// SwiftUI knows where it starts. Then, in one animated change, that bubble goes, the field
+    /// clears and the message joins the conversation under the same id: matchedGeometryEffect
+    /// carries it from the field to its place. With Reduce Motion it just fades in.
     private func send() {
         let text = trimmedDraft
-        guard !text.isEmpty else { return }
-        draft = ""
-        Task { if !(await model.sendMessage(text)) && draft.isEmpty { draft = text } }
+        guard !text.isEmpty, flying == nil else { return }
+        if reduceMotion {
+            let pending = withAnimation(AppModel.motion) {
+                draft = ""
+                return model.post(text)
+            }
+            deliver(pending)
+        } else {
+            flying = Flying(text: text)
+        }
+    }
+
+    private func land() {
+        guard let flying else { return }
+        landed = flying.id
+        let pending = withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
+            self.flying = nil
+            draft = ""
+            return model.post(flying.text, id: flying.id)
+        }
+        deliver(pending)
+    }
+
+    /// If sending fails the bubble goes and, unless something new was typed, the text comes back.
+    private func deliver(_ pending: ChatMessage) {
+        Task { if !(await model.deliver(pending)) && draft.isEmpty { draft = pending.text } }
     }
 
     private func open(_ photo: PhotoInfo) async {
@@ -265,19 +312,16 @@ private extension View {
 /// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
 /// In Play Mood, mine take its color and theirs a tint of it.
 private struct MessageBubble: View {
-    @Environment(\.playMood) private var playMood
     let message: ChatMessage
     let mine: Bool
+    /// Shared with the message field, so a message I send flies from there to here.
+    let sendSpace: Namespace.ID
 
     var body: some View {
         HStack {
             if mine { Spacer(minLength: 60) }
-            Text(message.text)
-                .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(fill, in: shape)
-                .animation(AppModel.motion, value: playMood)
+            BubbleText(text: message.text, mine: mine)
+                .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
                 .contextMenu {
                     Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
                     Text(message.at, format: .dateTime.hour().minute())
@@ -286,6 +330,22 @@ private struct MessageBubble: View {
             if !mine { Spacer(minLength: 60) }
         }
         .padding(.top, 6)
+    }
+}
+
+/// The bubble itself, also drawn over the message field while a message I send takes off.
+private struct BubbleText: View {
+    @Environment(\.playMood) private var playMood
+    let text: String
+    let mine: Bool
+
+    var body: some View {
+        Text(text)
+            .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(fill, in: shape)
+            .animation(AppModel.motion, value: playMood)
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }

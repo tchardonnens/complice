@@ -81,9 +81,9 @@ final class AppModel {
             let newSecurity = try SecureChannel.status()
             // Keys of photos that can no longer be opened go, so not even this phone can decrypt them.
             try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
+            show(newSecurity.messages, animation: Self.motion)
             withAnimation(Self.motion) {
                 partner = newSecurity.partnerMood
-                messages = newSecurity.messages
                 security = newSecurity
                 if inFlight == 0 {
                     thread = newThread
@@ -253,10 +253,22 @@ final class AppModel {
         do { return try await API.invite() } catch { alert = describe(error); return nil }
     }
 
-    /// Shows the message at once; takes it back and keeps the text in the field if sending fails.
-    func sendMessage(_ text: String) async -> Bool {
-        let pending = ChatMessage(from: me, text: text, at: .now, play: playOn)
-        withAnimation(Self.motion) { messages.append(pending) }
+    /// My messages on screen that aren't stored on this phone yet. A refresh or tick that lands
+    /// before the store has them keeps them, so a new bubble never blinks out and back in.
+    private var sendingIDs: Set<String> = []
+
+    /// Puts my message on screen at once, with whatever animation the caller wraps it in.
+    /// `deliver` then sends it.
+    func post(_ text: String, id: String = UUID().uuidString) -> ChatMessage {
+        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn)
+        sendingIDs.insert(pending.id)
+        messages.append(pending)
+        return pending
+    }
+
+    /// Sends a message `post` showed; takes it back if sending fails.
+    func deliver(_ pending: ChatMessage) async -> Bool {
+        defer { sendingIDs.remove(pending.id) }
         do {
             try await SecureChannel.sendMessage(pending) // same id: the next tick swaps in the stored copy
             sentCount += 1
@@ -265,6 +277,19 @@ final class AppModel {
             withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
             alert = describe(error)
             return false
+        }
+    }
+
+    /// Shows the stored messages plus any still sending. When only "seen" stamps changed, nothing
+    /// moves on screen, so it updates without an animation instead of re-animating the whole list.
+    private func show(_ stored: [ChatMessage], animation: Animation) {
+        let storedIDs = Set(stored.map(\.id))
+        let next = stored + messages.filter { sendingIDs.contains($0.id) && !storedIDs.contains($0.id) }
+        guard next != messages else { return }
+        if next.map(\.id) == messages.map(\.id) {
+            messages = next
+        } else {
+            withAnimation(animation) { messages = next }
         }
     }
 
@@ -279,10 +304,8 @@ final class AppModel {
     func tickMessages() {
         let seen = newlySeen
         newlySeen = []
-        guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn), kept != messages else { return }
-        // Keep an optimistic message that's still sending; it isn't stored yet.
-        let sending = messages.filter { message in message.from == me && !kept.contains { $0.id == message.id } }
-        withAnimation(Self.vanish) { messages = kept + sending }
+        guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn) else { return }
+        show(kept, animation: Self.vanish)
     }
 
     /// A "Sending…" bubble with a thumbnail appears at once and gives way to the real photo.
