@@ -17,9 +17,12 @@ final class AppModel {
     /// Text messages both ways, oldest first, kept on this phone only.
     var messages: [ChatMessage] = []
     var play = PlayState()
-    /// Can't reach the server: meanwhile look for the partner's phone nearby; found, the banner offers it.
+    /// Can't reach the server: meanwhile look for the partner's phone nearby for a while; found, the
+    /// banner offers it. Looking again takes a Retry or reopening the app, not the automatic retries.
     var connectionProblem: String? {
-        didSet { if connectionProblem == nil { nearby.stop() } else { nearby.start() } }
+        didSet {
+            if connectionProblem == nil { nearby.stop() } else if oldValue == nil { nearby.look() }
+        }
     }
     let nearby = Nearby()
     /// A retry is under way, from the banner's Retry button or because the network came back.
@@ -155,7 +158,7 @@ final class AppModel {
             try await SecureChannel.pairIfNeeded() // every other request is signed by the paired key
             let sync = try await API.sync()
             try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
-            try await SecureChannel.receive(sync.inbox) { [weak self] reading in
+            try await SecureChannel.receive(sync.inbox, sendingReceipts: false) { [weak self] reading in
                 withAnimation(Self.motion) { self?.readingInbox = reading }
             }
             let (serverThread, newPlay) = (sync.thread, sync.play)
@@ -188,6 +191,7 @@ final class AppModel {
                 connectionProblem = nil
             }
             preload(newThread)
+            sendReceiptsSoon()
             await flushOutbox()
             await updateBackdrop()
             WidgetCenter.shared.reloadAllTimelines()
@@ -209,8 +213,22 @@ final class AppModel {
 
     /// Something from the partner's phone nearby: shown without the server.
     private func receivedNearby(_ envelope: Envelope) async {
-        guard (try? await SecureChannel.receiveDirect(envelope)) == true else { return }
+        guard (try? await SecureChannel.receiveDirect(envelope, sendingReceipts: false)) == true else { return }
         showLocal()
+        sendReceiptsSoon()
+    }
+
+    @ObservationIgnored private var receiptsSoon: Task<Void, Never>?
+
+    /// Receipts go 2 s after messages arrive: with the chat open, the 1 s tick has marked them seen
+    /// by then, and one "seen" replaces "delivered" then "seen". With the chat closed, "delivered" goes.
+    private func sendReceiptsSoon() {
+        receiptsSoon?.cancel()
+        receiptsSoon = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            try? await SecureChannel.sendReceipts()
+        }
     }
 
     /// What this phone has, shown without asking the server.
@@ -245,6 +263,7 @@ final class AppModel {
         guard !retrying else { return }
         retrying = true
         await refresh()
+        if connectionProblem != nil { nearby.look() }
         retrying = false
     }
 
@@ -252,6 +271,7 @@ final class AppModel {
     /// couple changed. Reconnects with backoff; returns when the calling task is cancelled.
     func stayLive() async {
         defer { nearby.stop() } // iOS ends the link in the background anyway
+        if connectionProblem != nil { nearby.look() } // still offline from before: back in the app, look again
         var backoff = 1.0
         while !Task.isCancelled {
             if let socket = try? URLSession.shared.webSocketTask(with: API.eventsRequest()) {

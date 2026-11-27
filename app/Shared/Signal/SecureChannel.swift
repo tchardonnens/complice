@@ -205,7 +205,9 @@ enum SecureChannel {
     /// Decrypts everything waiting in the inbox, applies it, and acknowledges it. Returns whether
     /// anything new arrived. Messages from a changed identity stay queued until it's accepted.
     @discardableResult
-    static func receive(_ fetched: [Envelope]? = nil, arriving: (@MainActor (Bool) -> Void)? = nil) async throws -> Bool {
+    /// `sendingReceipts: false` leaves the receipts queued for the caller to send a moment later,
+    /// once the app has had a chance to show the messages (see `sendReceipts`).
+    static func receive(_ fetched: [Envelope]? = nil, sendingReceipts: Bool = true, arriving: (@MainActor (Bool) -> Void)? = nil) async throws -> Bool {
         let envelopes: [Envelope]
         if let fetched { envelopes = fetched } else { envelopes = try await API.inbox() }
         guard !envelopes.isEmpty else { return false }
@@ -213,16 +215,16 @@ enum SecureChannel {
         defer { Task { await arriving?(false) } }
         let (done, changed) = try process(envelopes)
         if !done.isEmpty { try await API.ackInbox(done) }
-        try? await sendReceipts() // queued again on failure, so the next receive retries
+        if sendingReceipts { try? await sendReceipts() } // left queued on failure, so the next receive retries
         return changed
     }
 
     /// An envelope that came straight from the partner's phone; it's from whoever this phone knows
     /// as the partner. Returns whether anything new arrived.
-    static func receiveDirect(_ envelope: Envelope) async throws -> Bool {
+    static func receiveDirect(_ envelope: Envelope, sendingReceipts: Bool = true) async throws -> Bool {
         guard let partner = try crypto.read({ $0.partnerName }) else { return false }
         let (_, changed) = try process([Envelope(id: envelope.id, from: partner, at: envelope.at, kind: envelope.kind, body: envelope.body)])
-        try? await sendReceipts()
+        if sendingReceipts { try? await sendReceipts() }
         return changed
     }
 
@@ -291,10 +293,12 @@ enum SecureChannel {
     }
 
     /// Sends the queued receipts, delivered before seen; they leave the queue once the server has them.
+    /// A message already seen needs no "delivered" too: seen says both.
     static func sendReceipts() async throws {
         let pending = try conversation.read { $0.unsentReceipts ?? [] }
+        let seen = Set(pending.filter { $0.kind == .seen }.map(\.id))
         for kind in ReceiptKind.allCases {
-            let ids = pending.filter { $0.kind == kind }.map(\.id)
+            let ids = pending.filter { $0.kind == kind && !(kind == .delivered && seen.contains($0.id)) }.map(\.id)
             if !ids.isEmpty { try await send(.receipt(kind: kind, ids: ids)) }
         }
         try conversation.change { $0.unsentReceipts?.removeAll { pending.contains($0) } }

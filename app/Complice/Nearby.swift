@@ -26,8 +26,24 @@ final class Nearby: NSObject {
     /// What both phones of the couple advertise and only they can compute (see `SecureChannel.nearbyToken`).
     @ObservationIgnored private var token: String?
 
-    /// Starts looking, unless already; needs a partner whose keys this phone has.
-    func start() {
+    /// How long it looks before giving up, to spare the battery while offline for a long time.
+    private static let lookFor: Duration = .seconds(120)
+    @ObservationIgnored private var giveUp: Task<Void, Never>?
+
+    /// Looks for the partner's phone for two minutes (again, if already looking); needs a partner
+    /// whose keys this phone has. Found or connected, it keeps going.
+    func look() {
+        start()
+        guard state == .looking else { return }
+        giveUp?.cancel()
+        giveUp = Task {
+            try? await Task.sleep(for: Self.lookFor)
+            guard !Task.isCancelled, self.state == .looking else { return }
+            self.stop()
+        }
+    }
+
+    private func start() {
         guard state == .off, let token = try? SecureChannel.nearbyToken() else { return }
         self.token = token
         let session = MCSession(peer: me, securityIdentity: nil, encryptionPreference: .required)
@@ -43,6 +59,7 @@ final class Nearby: NSObject {
     }
 
     func stop() {
+        giveUp?.cancel()
         guard state != .off else { return }
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
@@ -94,6 +111,7 @@ extension Nearby: MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDeleg
             guard peer == self.partner, self.state == .found else { return }
             self.partner = nil
             self.state = .looking
+            self.look() // a fresh two minutes from losing them
         }
     }
 

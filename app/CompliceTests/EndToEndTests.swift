@@ -119,6 +119,22 @@ final class EndToEndTests: XCTestCase {
         _ = try await land()
         XCTAssertEqual(try SecureChannel.status().catchingUp, 0)
         XCTAssertEqual(try SecureChannel.status().messages.suffix(2).map(\.text), ["first", "second"])
+
+        // Seen before the receipts go: one "seen" receipt, which also says delivered.
+        radio.air.removeAll()
+        be("Bella")
+        try await SecureChannel.sendMessage(ChatMessage(id: "s1", from: "Bella", text: "look", at: .now + 2))
+        be("Tom")
+        let frame = radio.air.removeFirst()
+        _ = try await SecureChannel.receiveDirect(Envelope(id: "nearby-s1", from: "", at: .now, kind: frame.kind, body: frame.body), sendingReceipts: false)
+        _ = try SecureChannel.updateMessages(seen: ["s1"], playOn: false)
+        try await SecureChannel.sendReceipts()
+        XCTAssertEqual(radio.air.count, 1, "seen only, not delivered then seen")
+        be("Bella")
+        _ = try await land()
+        let s1 = try XCTUnwrap(SecureChannel.status().messages.first { $0.id == "s1" })
+        XCTAssertNotNil(s1.deliveredAt)
+        XCTAssertNotNil(s1.seenAt)
     }
 
     func testMoodsAndPhotosTravelEndToEndAndAChangedIdentityBlocksUntilAccepted() async throws {
