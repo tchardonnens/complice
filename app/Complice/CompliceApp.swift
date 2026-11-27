@@ -70,7 +70,8 @@ struct MainView: View {
     }
 }
 
-/// Push plumbing: hands the APNs token to the server and shows banners while the app is open.
+/// Push plumbing: hands the APNs token to the server. Pushes stay silent while the app is open,
+/// since the live event stream already updates the screen.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
@@ -92,6 +93,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .sound, .list]
+        [] // app is open: no banner, sound, or Notification Center entry
     }
 }
