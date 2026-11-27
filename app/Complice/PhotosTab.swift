@@ -23,6 +23,8 @@ struct PhotosTab: View {
     /// Advances every second, so seen messages and opened photos disappear on time.
     @State private var now = Date.now
     @FocusState private var typing: Bool
+    /// Where the conversation ends and the composer begins, in the scroll view's space.
+    @State private var conversationBottom = CGFloat.infinity
 
     /// Photos come from the server, messages from this phone; both show in one timeline.
     enum Entry: Identifiable {
@@ -117,7 +119,11 @@ struct PhotosTab: View {
                 // Always bouncing, so the drag works even when the conversation is too short to scroll.
                 .scrollDismissesKeyboard(.interactively)
                 .scrollBounceBehavior(.always)
-                .simultaneousGesture(TapGesture().onEnded { if typing { typing = false } })
+                .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.bottom } action: { conversationBottom = $0 }
+                // The composer sits over the scroll view: a tap on Send mustn't put the keyboard away.
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                    if typing, tap.location.y < conversationBottom { typing = false }
+                })
                 // initial: also when the first load arrives, so the newest photo is in view.
                 .onChange(of: lastID, initial: true) { _, last in
                     guard let last else { return }
