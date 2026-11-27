@@ -40,6 +40,16 @@ final class AppModel {
     var backdrop: Backdrop?
     /// The partner's photo being fetched for the backdrop, so two refreshes don't fetch it twice.
     @ObservationIgnored private var fetchingBackdrop: String?
+    /// The partner's photos I haven't opened, downloaded as they arrive so they open at once. Still
+    /// sealed (decrypted only on tap), in memory only, and dropped once opened or gone.
+    @ObservationIgnored private var preloaded: [String: Data] = [:]
+    @ObservationIgnored private var preloading: Set<String> = []
+    /// Photos opened from `preloaded` whose "opened" hasn't reached the server yet (say, offline),
+    /// with when. Kept across launches, so this phone treats them as opened (they vanish on time
+    /// and can't be opened again) until the server knows; each refresh sends them first.
+    @ObservationIgnored private var unsentOpens: [String: Date] = sharedDefaults.dictionary(forKey: "unsentOpens") as? [String: Date] ?? [:] {
+        didSet { sharedDefaults.set(unsentOpens, forKey: "unsentOpens") }
+    }
     /// Settings › Play Mood: new photos as the conversation's background. On unless turned off.
     var photoBackdrops = sharedDefaults.object(forKey: "photoBackdrops") as? Bool ?? true {
         didSet {
@@ -95,12 +105,17 @@ final class AppModel {
     }
 
     func refresh() async {
+        await sendUnsentOpens()
         do {
             try await SecureChannel.publishKeys()
             try await SecureChannel.receive()
             async let photos = API.thread()
             async let playState = API.play()
-            let (newThread, newPlay) = try await (photos, playState)
+            let (serverThread, newPlay) = try await (photos, playState)
+            let newThread = serverThread.map { photo in
+                guard photo.openedAt == nil, let opened = unsentOpens[photo.id] else { return photo }
+                return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: opened, play: photo.play, save: photo.save)
+            }
             let newSecurity = try SecureChannel.status()
             // Keys of photos that can no longer be opened go, so not even this phone can decrypt them.
             try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
@@ -114,6 +129,7 @@ final class AppModel {
                 }
                 connectionProblem = nil
             }
+            preload(newThread)
             await updateBackdrop()
             WidgetCenter.shared.reloadAllTimelines()
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
@@ -369,7 +385,7 @@ final class AppModel {
         else { return }
         fetchingBackdrop = newest.id
         defer { fetchingBackdrop = nil }
-        guard let data = try? await SecureChannel.openPhoto(newest), let image = await decoded(data) else { return }
+        guard let data = try? await openedData(newest), let image = await decoded(data) else { return }
         // Play Mood may have ended, or I sent something newer, while it downloaded.
         guard playOn, photoBackdrops, newest.at > backdrop?.at ?? .distantPast else { return }
         withAnimation(Self.motion) {
@@ -380,11 +396,54 @@ final class AppModel {
         }
     }
 
+    /// Downloads, still sealed, the partner's photos I haven't opened, so the tap only has to
+    /// decrypt. The server doesn't count this as opening; `open` does that.
+    private func preload(_ photos: [PhotoInfo]) {
+        let waiting = Set(photos.filter { $0.from != me && $0.openedAt == nil }.map(\.id))
+        preloaded = preloaded.filter { waiting.contains($0.key) }
+        for id in waiting where preloaded[id] == nil && !preloading.contains(id) {
+            // Its key comes through Signal and may not be here yet; the next refresh tries again.
+            guard (try? SecureChannel.photoKey(id)) != nil else { continue }
+            preloading.insert(id)
+            Task {
+                defer { preloading.remove(id) }
+                guard let sealed = try? await API.downloadPhoto(id) else { return }
+                // Opened (or gone) while it downloaded: don't keep it.
+                guard thread.contains(where: { $0.id == id && $0.openedAt == nil }) else { return }
+                preloaded[id] = sealed
+            }
+        }
+    }
+
+    /// Tells the server about photos opened from preloaded bytes. Kept for later only when the
+    /// server can't be reached; any other answer (such as "already opened") settles it.
+    private func sendUnsentOpens() async {
+        for id in unsentOpens.keys {
+            do {
+                try await API.markOpened(id)
+                unsentOpens[id] = nil
+            } catch is URLError {
+            } catch {
+                unsentOpens[id] = nil
+            }
+        }
+    }
+
+    /// The photo's JPEG, opening it: decrypted from the preloaded copy when there is one (then the
+    /// server is told just after), otherwise fetched, which opens it on the server.
+    private func openedData(_ photo: PhotoInfo) async throws -> Data {
+        guard let sealed = preloaded.removeValue(forKey: photo.id) else { return try await SecureChannel.openPhoto(photo) }
+        let data = try await SecureChannel.openPhoto(photo, sealed: sealed)
+        unsentOpens[photo.id] = .now
+        Task { await sendUnsentOpens() }
+        return data
+    }
+
     /// The server deletes the photo as it hands it over: this works once.
     func open(_ photo: PhotoInfo) async -> UIImage? {
         defer { Task { await refresh() } }
         do {
-            guard let image = await decoded(try await SecureChannel.openPhoto(photo)) else {
+            guard let image = await decoded(try await openedData(photo)) else {
                 alert = "That photo couldn't be shown."
                 return nil
             }

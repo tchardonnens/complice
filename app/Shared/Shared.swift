@@ -189,6 +189,20 @@ enum API {
         try decoder.decode([PhotoInfo].self, from: try await fetch(request(url("photos"))))
     }
 
+    /// The sealed photo without opening it, so it's on the phone before the tap. Older servers
+    /// don't have this (404): the photo is then simply fetched on tap.
+    static func downloadPhoto(_ id: String) async throws -> Data {
+        var req = try request(url("photos/\(id)"))
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        return try await fetch(req)
+    }
+
+    /// Opens a photo already downloaded: the server tells the sender and deletes it, without
+    /// sending it again. An older server ignores `mark_only` and sends it anyway; that's harmless.
+    static func markOpened(_ id: String) async throws {
+        _ = try await call("photos/\(id)/open", method: "POST", extra: [URLQueryItem(name: "mark_only", value: "true")])
+    }
+
     /// Fetches the photo; the server deletes it in the same call, so this works once.
     static func openPhoto(_ id: String) async throws -> Data {
         var req = try request(url("photos/\(id)/open"))
