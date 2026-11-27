@@ -297,11 +297,13 @@ enum SecureChannel {
 
     /// Encrypts the photo with its own key, sends the key through Signal, then uploads the sealed
     /// bytes under the same id, so the photo never reaches the partner without its key.
-    static func sendPhoto(_ jpeg: Data) async throws {
+    /// Returns the id the photo has in the conversation.
+    @discardableResult static func sendPhoto(_ jpeg: Data) async throws -> String {
         let (sealed, key) = try PhotoCrypto.seal(jpeg)
         let id = UUID().uuidString
         try await send(.photoKey(id: id, key: key))
         try await API.sendPhoto(sealed: sealed, id: id)
+        return id
     }
 
     /// The photo's JPEG. The key is checked before downloading: the server deletes a view-once

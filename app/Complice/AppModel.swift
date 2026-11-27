@@ -35,6 +35,20 @@ final class AppModel {
     var notificationsDenied = false
     /// Bumped after each successful send, to trigger haptics.
     var sentCount = 0
+    /// While Play Mood is on, the newest photo either of you sent in it, shown behind the
+    /// conversation. In memory only, and gone as soon as Play Mood ends.
+    var backdrop: Backdrop?
+    /// The partner's photo being fetched for the backdrop, so two refreshes don't fetch it twice.
+    @ObservationIgnored private var fetchingBackdrop: String?
+    /// Settings › Play Mood: new photos as the conversation's background. On unless turned off.
+    var photoBackdrops = sharedDefaults.object(forKey: "photoBackdrops") as? Bool ?? true {
+        didSet {
+            sharedDefaults.set(photoBackdrops, forKey: "photoBackdrops")
+            if photoBackdrops { Task { await updateBackdrop() } } else { backdrop = nil }
+        }
+    }
+    /// The photo behind the conversation right now, if any.
+    var shownBackdrop: Backdrop? { playOn && photoBackdrops ? backdrop : nil }
 
     /// Retries as soon as the phone is back online, so the banner goes without waiting for the
     /// live connection's backoff.
@@ -56,6 +70,15 @@ final class AppModel {
     struct Upload: Identifiable {
         let id = UUID()
         let thumbnail: UIImage?
+    }
+
+    struct Backdrop: Equatable {
+        /// The photo's id in the conversation.
+        let id: String
+        let at: Date
+        let image: UIImage
+
+        static func == (a: Backdrop, b: Backdrop) -> Bool { a.id == b.id }
     }
 
     /// Snappy springs, or a short crossfade when Reduce Motion is on.
@@ -91,6 +114,7 @@ final class AppModel {
                 }
                 connectionProblem = nil
             }
+            await updateBackdrop()
             WidgetCenter.shared.reloadAllTimelines()
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
             canAskForNotifications = status == .notDetermined
@@ -317,13 +341,43 @@ final class AppModel {
         let upload = Upload(thumbnail: UIImage(data: jpeg)?.preparingThumbnail(of: CGSize(width: 160, height: 160)))
         withAnimation(Self.motion) { uploads.append(upload) }
         do {
-            try await SecureChannel.sendPhoto(jpeg)
+            let playing = playOn
+            let id = try await SecureChannel.sendPhoto(jpeg)
+            // My own photo can't be fetched back (its key goes), so the backdrop is this copy.
+            if playing && playOn && photoBackdrops, let image = UIImage(data: jpeg) {
+                withAnimation(Self.motion) { backdrop = Backdrop(id: id, at: .now, image: image) }
+            }
             sentCount += 1
             await refresh()
         } catch {
             alert = describe(error)
         }
         withAnimation(Self.motion) { uploads.removeAll { $0.id == upload.id } }
+    }
+
+    /// In Play Mood, a new photo from the partner goes behind the conversation by itself: Play Mood
+    /// photos can be viewed again while it's on, so fetching it costs nothing. When Play Mood ends
+    /// the backdrop goes (the view dissolves it), like the photos themselves.
+    private func updateBackdrop() async {
+        guard playOn, photoBackdrops else {
+            backdrop = nil
+            return
+        }
+        guard let newest = thread.last(where: { $0.from != me && $0.play == true }),
+              newest.at > backdrop?.at ?? .distantPast,
+              fetchingBackdrop != newest.id
+        else { return }
+        fetchingBackdrop = newest.id
+        defer { fetchingBackdrop = nil }
+        guard let data = try? await SecureChannel.openPhoto(newest), let image = UIImage(data: data) else { return }
+        // Play Mood may have ended, or I sent something newer, while it downloaded.
+        guard playOn, photoBackdrops, newest.at > backdrop?.at ?? .distantPast else { return }
+        withAnimation(Self.motion) {
+            backdrop = Backdrop(id: newest.id, at: newest.at, image: image)
+            if let i = thread.firstIndex(where: { $0.id == newest.id }), thread[i].openedAt == nil {
+                thread[i] = PhotoInfo(id: newest.id, from: newest.from, at: newest.at, openedAt: .now, play: newest.play, save: newest.save)
+            }
+        }
     }
 
     /// The server deletes the photo as it hands it over: this works once.

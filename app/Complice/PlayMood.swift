@@ -1,7 +1,8 @@
 import SwiftUI
 
 // How the chat looks around Play Mood: a banner when the partner invites you, and a warmer chat
-// while it's on, so it's obvious at a glance that nothing is vanishing.
+// while it's on, so it's obvious at a glance that nothing is vanishing. The newest photo becomes
+// the conversation's background.
 
 /// Above the conversation while the partner's invitation waits for an answer: Join or Decline
 /// right there, without opening the Play Mood menu.
@@ -106,31 +107,70 @@ struct PlayMoodTitle: View {
     }
 }
 
-/// Behind the conversation while Play Mood is on: a glow of the Play Mood color from the top.
+/// Behind the conversation while Play Mood is on: the newest photo either of you sent in it,
+/// dimmed so the bubbles stay readable, or, before any photo, a glow of the Play Mood color from
+/// the top (also when Settings › Play Mood turns photo backgrounds off). The photo dissolves away when Play Mood ends, like the photos themselves.
 struct PlayMoodBackdrop: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var photo: AppModel.Backdrop? { model.shownBackdrop }
 
     var body: some View {
         ZStack {
             if model.playOn {
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.play.opacity(0.22), location: 0),
-                        .init(color: Color.play.opacity(0.08), location: 0.45),
-                        .init(color: Color.play.opacity(0.04), location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-                .transition(.opacity)
+                glow.transition(.opacity)
+            }
+            if let photo {
+                PhotoBackdrop(image: photo.image)
+                    .id(photo.id) // a new photo is a new view: the old one fades out under it
+                    .transition(.asymmetric(insertion: .opacity, removal: reduceMotion ? .opacity : .vanish()))
             }
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.6), value: model.playOn)
+        .animation(AppModel.vanish, value: photo?.id)
         .accessibilityHidden(true)
+    }
+
+    private var glow: some View {
+        LinearGradient(
+            stops: [
+                .init(color: Color.play.opacity(0.22), location: 0),
+                .init(color: Color.play.opacity(0.08), location: 0.45),
+                .init(color: Color.play.opacity(0.04), location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+}
+
+/// A photo filling the screen behind the conversation, kept out of screenshots like any photo
+/// (`CaptureProof`), under a dark veil and a touch of the Play Mood color so text reads over it.
+private struct PhotoBackdrop: View {
+    let image: UIImage
+
+    var body: some View {
+        ZStack {
+            Color.black
+            CaptureProof(image: image, fill: true)
+            LinearGradient(
+                stops: [
+                    .init(color: Color.play.opacity(0.35), location: 0),
+                    .init(color: .black.opacity(0.25), location: 0.35),
+                    .init(color: .black.opacity(0.45), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+        }
     }
 }
 
 private struct PlayMoodKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct OverPhotoKey: EnvironmentKey {
     static let defaultValue = false
 }
 
@@ -139,5 +179,11 @@ extension EnvironmentValues {
     var playMood: Bool {
         get { self[PlayMoodKey.self] }
         set { self[PlayMoodKey.self] = newValue }
+    }
+
+    /// A photo is behind the conversation: the partner's bubbles turn to frosted glass to stay readable.
+    var overPhoto: Bool {
+        get { self[OverPhotoKey.self] }
+        set { self[OverPhotoKey.self] = newValue }
     }
 }

@@ -146,6 +146,7 @@ struct PhotosTab: View {
             .safeAreaInset(edge: .top, spacing: 0) { PlayInviteBanner() }
             .background { PlayMoodBackdrop() }
             .environment(\.playMood, model.playOn)
+            .environment(\.overPhoto, model.shownBackdrop != nil)
             .tint(model.playOn ? Color.play : .primary)
             .sensoryFeedback(.impact(weight: .medium), trigger: model.playOn) { _, on in on }
             .refreshable { await model.refresh() }
@@ -276,7 +277,7 @@ struct PhotosTab: View {
 
 /// Disappearing: blurs, shrinks toward its side of the screen, drifts up and fades out, like smoke.
 /// Without `motion` (Reduce Motion) it only fades.
-private struct Vanish: ViewModifier {
+struct Vanish: ViewModifier {
     let progress: CGFloat
     let anchor: UnitPoint
     var motion = true
@@ -291,7 +292,7 @@ private struct Vanish: ViewModifier {
     }
 }
 
-private extension AnyTransition {
+extension AnyTransition {
     /// What a seen message or opened photo does as it goes.
     static func vanish(toward anchor: UnitPoint = .center) -> AnyTransition {
         .modifier(active: Vanish(progress: 1, anchor: anchor), identity: Vanish(progress: 0, anchor: anchor))
@@ -310,7 +311,7 @@ private extension View {
 }
 
 /// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
-/// In Play Mood, mine take its color and theirs a tint of it.
+/// In Play Mood, mine take its color and theirs a tint of it, or frosted glass over a photo.
 private struct MessageBubble: View {
     let message: ChatMessage
     let mine: Bool
@@ -336,6 +337,7 @@ private struct MessageBubble: View {
 /// The bubble itself, also drawn over the message field while a message I send takes off.
 private struct BubbleText: View {
     @Environment(\.playMood) private var playMood
+    @Environment(\.overPhoto) private var overPhoto
     let text: String
     let mine: Bool
 
@@ -344,8 +346,15 @@ private struct BubbleText: View {
             .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(fill, in: shape)
+            .background {
+                if overPhoto && !mine {
+                    shape.fill(.regularMaterial)
+                } else {
+                    shape.fill(fill)
+                }
+            }
             .animation(AppModel.motion, value: playMood)
+            .animation(AppModel.motion, value: overPhoto)
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }
@@ -641,7 +650,7 @@ private struct UploadTile: View {
 /// Shows `image` inside the layer iOS blanks out of screenshots and screen recordings for password
 /// fields. shortcut: borrows UITextField's private canvas view; if a future iOS renames it the photo
 /// still shows (never lost, since the server already deleted it) but is capturable. Recheck after major iOS updates.
-private struct CaptureProof: UIViewRepresentable {
+struct CaptureProof: UIViewRepresentable {
     let image: UIImage
     var fill = false
 
