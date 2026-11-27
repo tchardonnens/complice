@@ -11,9 +11,6 @@ struct MoodTab: View {
     var body: some View {
         NavigationStack {
             List {
-                if model.connectionProblem != nil {
-                    Section { ConnectionNotice() }
-                }
                 if model.security?.identityChanged == true {
                     Section { IdentityChangedNotice() }
                 }
@@ -68,6 +65,7 @@ struct MoodTab: View {
                     Text("Pick any emoji and write what you like, or tap a mood to share it at once. Your partner sees it here and on their widget.")
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { ConnectionBanner().padding(.bottom, 6) }
             .navigationTitle("Mood")
             .toolbar { SettingsButton() }
             .refreshable { await model.refresh() }
@@ -75,12 +73,14 @@ struct MoodTab: View {
         }
     }
 
+    /// Clears the fields at once; if it doesn't go through, the banner's Retry sends the same mood
+    /// and note again.
     private func send(_ emoji: String) async {
-        if await model.sendMood(emoji, note: note.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            note = ""
-            self.emoji = ""
-            focused = false
-        }
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = ""
+        self.emoji = ""
+        focused = false
+        await model.sendMood(emoji, note: note)
     }
 }
 

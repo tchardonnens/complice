@@ -159,23 +159,18 @@ struct PhotosTab: View {
             .onChange(of: picked) {
                 guard let item = picked else { return }
                 picked = nil
-                Task {
-                    guard let data = try? await item.loadTransferable(type: Data.self) else {
-                        model.alert = "Couldn't read that photo."
-                        return
-                    }
-                    await model.sendPhoto(data)
-                }
+                // The tile shows at once; the photo is read (maybe from iCloud) behind it.
+                Task { await model.sendPhoto { try? await item.loadTransferable(type: Data.self) } }
             }
             .fullScreenCover(isPresented: $showCamera) {
                 Camera { image in
-                    guard let data = image.jpegData(compressionQuality: 0.9) else { return }
-                    Task { await model.sendPhoto(data) }
+                    // Encoded off the main thread, so the camera closes onto the tile at once.
+                    Task { await model.sendPhoto { await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.9) }.value } }
                 }
                 .ignoresSafeArea()
             }
             .fullScreenCover(item: $viewing, onDismiss: {
-                if let failedToOpen { model.alert = failedToOpen }
+                if let failedToOpen { model.fail("The photo didn't open", why: failedToOpen) }
                 failedToOpen = nil
             }) { photo in
                 ViewOnce(image: photo.image, from: photo.from, replayable: photo.replayable) { viewing = nil }
@@ -613,6 +608,9 @@ private struct PhotoTile: View {
                     .buttonStyle(.bordered)
             case (false, "requested"):
                 Label("Save requested", image: "ph.hourglass").foregroundStyle(.secondary)
+            case (false, "approved") where model.savedPhotos.contains(photo.id):
+                Label("Saved to Photos", image: "ph.check").foregroundStyle(.secondary)
+                    .transition(.blurReplace)
             case (false, "approved"):
                 Button { Task { await model.saveToPhotos(photo) } } label: { Label("Save to Photos", image: "ph.download-simple") }
                     .buttonStyle(.borderedProminent).foregroundStyle(Color(.systemBackground)) // white label would vanish on a white (dark mode) button
@@ -640,31 +638,63 @@ private struct PhotoTile: View {
     }
 }
 
-/// My photo on its way up: its thumbnail, dimmed, until the server has it.
+/// My photo on its way up: its thumbnail, dimmed, until the server has it. It shows before the
+/// photo has even been read (no thumbnail yet). If the upload fails it stays, marked "Not sent",
+/// with Retry and Delete, so the photo isn't lost.
 private struct UploadTile: View {
+    @Environment(AppModel.self) private var model
     let upload: AppModel.Upload
 
     var body: some View {
         HStack {
             Spacer(minLength: 0)
-            ZStack {
-                Color.black
-                if let thumbnail = upload.thumbnail {
-                    Image(uiImage: thumbnail).resizable().scaledToFill().opacity(0.5)
+            VStack(alignment: .trailing, spacing: 6) {
+                ZStack {
+                    Color.black
+                    if let thumbnail = upload.thumbnail {
+                        Image(uiImage: thumbnail).resizable().scaledToFill().opacity(0.5)
+                            .transition(.opacity)
+                    }
+                    VStack(spacing: 8) {
+                        if upload.failed == nil {
+                            ProgressView().tint(.white)
+                            Text("Sending…").font(.footnote.weight(.medium))
+                        } else {
+                            Image("ph.warning-circle").resizable().frame(width: 40, height: 40)
+                            Text("Not sent").font(.footnote.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .id(upload.failed == nil)
+                    .transition(.blurReplace)
                 }
-                VStack(spacing: 8) {
-                    ProgressView().tint(.white)
-                    Text("Sending…").font(.footnote.weight(.medium))
+                .frame(width: tileSide, height: tileSide)
+                .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
+                .grayscale(1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(upload.failed == nil ? "Sending photo" : "Photo not sent")
+                if let failed = upload.failed {
+                    HStack(spacing: 8) {
+                        Text(failed).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.trailing)
+                        Button { model.discardUpload(upload) } label: { Label("Delete", image: "ph.trash").labelStyle(.iconOnly) }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .tint(.primary)
+                        Button { Task { await model.retryUpload(upload) } } label: { Label("Retry", image: "ph.arrow-clockwise") }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .foregroundStyle(Color(.systemBackground))
+                    }
+                    .font(.footnote)
+                    .controlSize(.small)
+                    .frame(maxWidth: tileSide, alignment: .trailing)
+                    .transition(.opacity)
                 }
-                .foregroundStyle(.white)
             }
-            .frame(width: tileSide, height: tileSide)
-            .clipShape(RoundedRectangle(cornerRadius: tileRadius, style: .continuous))
-            .grayscale(1)
         }
         .padding(.top, 10)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Sending photo")
+        .animation(AppModel.motion, value: upload.failed)
+        .animation(AppModel.motion, value: upload.thumbnail != nil)
     }
 }
 

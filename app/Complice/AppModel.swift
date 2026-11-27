@@ -4,9 +4,9 @@ import SwiftUI
 import UserNotifications
 import WidgetKit
 
-/// Everything both tabs show, loaded from the server. Errors from a refresh show in a banner above
-/// the message field (they're usually no connection); errors from something the user just did show
-/// as an alert.
+/// Everything both tabs show, loaded from the server. What the user does shows at once and goes to
+/// the server after (see `optimistic`). Errors from a refresh (usually no connection) and from
+/// something the user just did (`failure`) show in the banner above the message field.
 @MainActor @Observable
 final class AppModel {
     var partner: Mood?
@@ -20,12 +20,20 @@ final class AppModel {
     var connectionProblem: String?
     /// A retry is under way, from the banner's Retry button or because the network came back.
     var retrying = false
+    /// Something the user just did that didn't go through (it's been undone on screen), in the
+    /// banner with Retry when it can simply be tried again.
+    var failure: Failure?
+    /// For what needs reading or an answer, such as a permission to give in Settings.
     var alert: String?
     var showSettings = false
     var showSafetyNumber = false
-    /// Photos on their way up, shown as "Sending…" bubbles at the end of the conversation.
+    /// Photos on their way up, shown as "Sending…" tiles at the end of the conversation.
     var uploads: [Upload] = []
-    var sendingPhoto: Bool { !uploads.isEmpty }
+    /// Photos the server took but a refresh may not list yet (it asked before they arrived), so
+    /// they don't blink out of the conversation and back in.
+    @ObservationIgnored private var justSent: [PhotoInfo] = []
+    /// Photos the user has saved to their library, marked at once.
+    var savedPhotos: Set<String> = []
     /// Optimistic changes awaiting the server; refreshes don't overwrite thread/play meanwhile.
     private var inFlight = 0
     /// iOS hasn't asked about notifications yet: the Photos tab offers to turn them on, in context
@@ -79,7 +87,22 @@ final class AppModel {
 
     struct Upload: Identifiable {
         let id = UUID()
-        let thumbnail: UIImage?
+        var thumbnail: UIImage?
+        /// The photo ready to go, kept until the server has it so a failed upload can be retried.
+        var jpeg: Data?
+        /// Why it didn't go: the tile then offers Retry and Delete.
+        var failed: String?
+    }
+
+    struct Failure: Equatable {
+        let id = UUID()
+        /// What didn't happen, e.g. "Play Mood didn't end".
+        let what: String
+        /// Why, e.g. no connection.
+        let why: String
+        let retry: (() async -> Void)?
+
+        static func == (a: Failure, b: Failure) -> Bool { a.id == b.id }
     }
 
     struct Backdrop: Equatable {
@@ -106,16 +129,21 @@ final class AppModel {
 
     func refresh() async {
         await sendUnsentOpens()
+        let started = Date.now
         do {
             try await SecureChannel.publishKeys()
             try await SecureChannel.receive()
             async let photos = API.thread()
             async let playState = API.play()
             let (serverThread, newPlay) = try await (photos, playState)
-            let newThread = serverThread.map { photo in
+            var newThread = serverThread.map { photo in
                 guard photo.openedAt == nil, let opened = unsentOpens[photo.id] else { return photo }
                 return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: opened, play: photo.play, save: photo.save)
             }
+            // A photo the server took after this refresh asked isn't missing, just not listed yet.
+            let listed = Set(newThread.map(\.id))
+            justSent.removeAll { $0.at < started || listed.contains($0.id) }
+            newThread += justSent
             let newSecurity = try SecureChannel.status()
             // Keys of photos that can no longer be opened go, so not even this phone can decrypt them.
             try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
@@ -188,8 +216,9 @@ final class AppModel {
     var unopened: Int { thread.filter { $0.from != me && $0.openedAt == nil }.count }
 
     /// Shows `change` at once, then runs `action` on the server; if that fails, the change is
-    /// rolled back and an alert explains why. A refresh afterwards settles on the server's state.
-    func optimistic(_ change: () -> Void, _ action: () async throws -> Void) async {
+    /// rolled back and the banner says `what` didn't happen, with Retry running `retry`. A refresh
+    /// afterwards settles on the server's state.
+    func optimistic(_ what: String, retry: @escaping () async -> Void, _ change: () -> Void, _ action: () async throws -> Void) async {
         let before = (thread, play)
         withAnimation(Self.motion, change)
         inFlight += 1
@@ -199,15 +228,36 @@ final class AppModel {
         } catch {
             inFlight -= 1
             withAnimation(Self.motion) { (thread, play) = before }
-            alert = describe(error)
+            fail(what, error, retry: retry)
         }
         await refresh()
     }
 
+    /// Tells the user, in the banner, that `what` didn't happen.
+    func fail(_ what: String, why: String, retry: (() async -> Void)? = nil) {
+        withAnimation(Self.motion) { failure = Failure(what: what, why: why, retry: retry) }
+    }
+
+    func fail(_ what: String, _ error: Error, retry: (() async -> Void)? = nil) {
+        fail(what, why: describe(error), retry: retry)
+    }
+
+    /// The banner's Retry: tries the failed action again, optimistic once more.
+    func retryFailure() async {
+        guard let action = failure?.retry else { return }
+        withAnimation(Self.motion) { failure = nil }
+        await action()
+    }
+
+    func dismissFailure() {
+        withAnimation(Self.motion) { failure = nil }
+    }
+
     /// Invites the partner, or joins their invitation (then Play Mood is on).
     func startPlay() async {
-        await optimistic({
-            if play.state == "requested" && play.by != me {
+        let joining = play.state == "requested" && play.by != me
+        await optimistic(joining ? "You didn't join Play Mood" : "\(partnerName) wasn't invited", retry: { [weak self] in await self?.startPlay() }, {
+            if joining {
                 play = PlayState(state: "on", since: .now)
             } else if play.state == "off" {
                 play = PlayState(state: "requested", by: me)
@@ -217,40 +267,54 @@ final class AppModel {
 
     /// Ends Play Mood (or cancels / declines an invitation): its photos stop replaying.
     func stopPlay() async {
-        await optimistic({
+        let what = switch play.state {
+        case "on": "Play Mood didn't end"
+        case "requested" where play.by == me: "Your invitation wasn't cancelled"
+        default: "The invitation wasn't declined"
+        }
+        await optimistic(what, retry: { [weak self] in await self?.stopPlay() }, {
             play = PlayState()
             for i in thread.indices { thread[i].play = false }
         }, API.stopPlay)
     }
 
     func requestSave(_ photo: PhotoInfo) async {
-        await optimistic({ setSave(photo, "requested") }) { try await API.requestSave(photo.id) }
+        await optimistic("Your request to save wasn't sent", retry: { [weak self] in await self?.requestSave(photo) }, {
+            setSave(photo, "requested")
+        }) { try await API.requestSave(photo.id) }
     }
 
     func answerSave(_ photo: PhotoInfo, allow: Bool) async {
-        await optimistic({ setSave(photo, allow ? "approved" : "denied") }) { try await API.answerSave(photo.id, allow: allow) }
+        await optimistic("Your answer wasn't sent", retry: { [weak self] in await self?.answerSave(photo, allow: allow) }, {
+            setSave(photo, allow ? "approved" : "denied")
+        }) { try await API.answerSave(photo.id, allow: allow) }
     }
 
     private func setSave(_ photo: PhotoInfo, _ save: String) {
         if let i = thread.firstIndex(where: { $0.id == photo.id }) { thread[i].save = save }
     }
 
-    /// Fetches the photo again (only a Play Mood photo the sender allowed reaches this) and adds it
-    /// to the library. Add-only access: Complice can't read the library.
+    /// Shows the photo as saved at once, then fetches it again (only a Play Mood photo the sender
+    /// allowed reaches this) and adds it to the library; unmarks it if that fails. Add-only access:
+    /// Complice can't read the library.
     func saveToPhotos(_ photo: PhotoInfo) async {
+        guard !savedPhotos.contains(photo.id) else { return }
+        withAnimation(Self.motion) { _ = savedPhotos.insert(photo.id) }
+        sentCount += 1
         do {
             let data = try await SecureChannel.openPhoto(photo)
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
+                withAnimation(Self.motion) { _ = savedPhotos.remove(photo.id) }
                 alert = "Allow Complice to add photos in Settings › Complice › Photos."
                 return
             }
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
             }
-            sentCount += 1
         } catch {
-            alert = describe(error)
+            withAnimation(Self.motion) { _ = savedPhotos.remove(photo.id) }
+            fail("The photo wasn't saved", error, retry: { [weak self] in await self?.saveToPhotos(photo) })
         }
     }
 
@@ -272,19 +336,21 @@ final class AppModel {
         canAskForNotifications = false
     }
 
-    /// Highlights the mood and plays the haptic at once; puts the previous mood back if sending fails.
-    func sendMood(_ emoji: String, note: String) async -> Bool {
+    /// Highlights the mood and plays the haptic at once; puts the previous mood back if sending
+    /// fails, and the banner offers to send it again.
+    func sendMood(_ emoji: String, note: String) async {
         let previous = sharedDefaults.string(forKey: "myMood")
         withAnimation(Self.motion) { sharedDefaults.set(emoji, forKey: "myMood") }
         sentCount += 1
         do {
             try await SecureChannel.send(.mood(Mood(from: me, mood: emoji, note: note, at: .now)))
             sharedDefaults.set(Date.now, forKey: "myMoodAt")
-            return true
         } catch {
-            withAnimation(Self.motion) { sharedDefaults.set(previous, forKey: "myMood") }
-            alert = describe(error)
-            return false
+            // Unless another mood was picked meanwhile.
+            if sharedDefaults.string(forKey: "myMood") == emoji {
+                withAnimation(Self.motion) { sharedDefaults.set(previous, forKey: "myMood") }
+            }
+            fail("Your mood wasn't shared", error, retry: { [weak self] in await self?.sendMood(emoji, note: note) })
         }
     }
 
@@ -306,7 +372,8 @@ final class AppModel {
         return pending
     }
 
-    /// Sends a message `post` showed; takes it back if sending fails.
+    /// Sends a message `post` showed; takes it back if sending fails (the caller puts the text
+    /// back in the field, so the banner needs no Retry).
     func deliver(_ pending: ChatMessage) async -> Bool {
         defer { sendingIDs.remove(pending.id) }
         do {
@@ -315,7 +382,7 @@ final class AppModel {
             return true
         } catch {
             withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
-            alert = describe(error)
+            fail("Your message wasn't sent", error)
             return false
         }
     }
@@ -348,27 +415,63 @@ final class AppModel {
         show(kept, animation: Self.vanish)
     }
 
-    /// A "Sending…" bubble with a thumbnail appears at once and gives way to the real photo.
-    func sendPhoto(_ data: Data) async {
-        guard let jpeg = uploadJPEG(data) else {
-            alert = "That file isn't a photo Complice can read."
+    /// A "Sending…" tile appears at once, before the photo has even been read (one from iCloud can
+    /// take a while to arrive); `load` then reads it. Shrinking it happens off the main thread.
+    func sendPhoto(_ load: () async -> Data?) async {
+        let upload = Upload()
+        withAnimation(Self.motion) { uploads.append(upload) }
+        guard let data = await load(),
+              let jpeg = await Task.detached(priority: .userInitiated, operation: { uploadJPEG(data) }).value
+        else {
+            withAnimation(Self.motion) { uploads.removeAll { $0.id == upload.id } }
+            fail("The photo wasn't sent", why: "Complice couldn't read it.")
             return
         }
-        let upload = Upload(thumbnail: UIImage(data: jpeg)?.preparingThumbnail(of: CGSize(width: 160, height: 160)))
-        withAnimation(Self.motion) { uploads.append(upload) }
+        let thumbnail = await UIImage(data: jpeg)?.byPreparingThumbnail(ofSize: CGSize(width: 320, height: 320))
+        changeUpload(upload.id) {
+            $0.jpeg = jpeg
+            $0.thumbnail = thumbnail
+        }
+        await deliverPhoto(upload.id)
+    }
+
+    /// The tile's Retry, after an upload failed.
+    func retryUpload(_ upload: Upload) async {
+        changeUpload(upload.id) { $0.failed = nil }
+        await deliverPhoto(upload.id)
+    }
+
+    /// The tile's Delete, after an upload failed: the photo never left this phone.
+    func discardUpload(_ upload: Upload) {
+        withAnimation(Self.motion) { uploads.removeAll { $0.id == upload.id } }
+    }
+
+    private func changeUpload(_ id: UUID, _ change: (inout Upload) -> Void) {
+        guard let i = uploads.firstIndex(where: { $0.id == id }) else { return }
+        withAnimation(Self.motion) { change(&uploads[i]) }
+    }
+
+    /// Uploads a prepared photo. As soon as the server has it, it takes the tile's place in the
+    /// conversation, without waiting for a refresh. If it fails the tile stays, marked, with Retry.
+    private func deliverPhoto(_ id: UUID) async {
+        guard let jpeg = uploads.first(where: { $0.id == id })?.jpeg else { return }
         do {
             let playing = playOn
-            let id = try await SecureChannel.sendPhoto(jpeg)
+            let photoID = try await SecureChannel.sendPhoto(jpeg)
             // My own photo can't be fetched back (its key goes), so the backdrop is this copy.
-            if playing && playOn && photoBackdrops, let image = UIImage(data: jpeg) {
-                withAnimation(Self.motion) { backdrop = Backdrop(id: id, at: .now, image: image) }
+            let image = playing && photoBackdrops ? await decoded(jpeg) : nil
+            let sent = PhotoInfo(id: photoID, from: me, at: .now, openedAt: nil, play: playing)
+            justSent.append(sent)
+            withAnimation(Self.motion) {
+                uploads.removeAll { $0.id == id }
+                if !thread.contains(where: { $0.id == photoID }) { thread.append(sent) }
+                if let image, playOn, photoBackdrops { backdrop = Backdrop(id: photoID, at: sent.at, image: image) }
             }
             sentCount += 1
             await refresh()
         } catch {
-            alert = describe(error)
+            changeUpload(id) { $0.failed = describe(error) }
         }
-        withAnimation(Self.motion) { uploads.removeAll { $0.id == upload.id } }
     }
 
     /// In Play Mood, a new photo from the partner goes behind the conversation by itself: Play Mood
@@ -439,22 +542,31 @@ final class AppModel {
         return data
     }
 
-    /// The server deletes the photo as it hands it over: this works once.
+    /// The server deletes the photo as it hands it over: this works once. The tile and the badge
+    /// show it opened from the tap, which never makes it last longer than it would have; if it
+    /// didn't reach this phone after all, it's openable again (the refresh after has the last word).
     func open(_ photo: PhotoInfo) async -> UIImage? {
-        defer { Task { await refresh() } }
+        let marked = photo.openedAt == nil
+        if marked, let i = thread.firstIndex(where: { $0.id == photo.id }), thread[i].openedAt == nil {
+            withAnimation(Self.motion) {
+                thread[i] = PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: .now, play: photo.play, save: photo.save)
+            }
+        }
+        inFlight += 1 // a refresh mid-download mustn't flip the tile back to "Tap to view"
+        defer {
+            inFlight -= 1
+            Task { await refresh() }
+        }
         do {
             guard let image = await decoded(try await openedData(photo)) else {
                 alert = "That photo couldn't be shown."
                 return nil
             }
-            // The server has marked it opened; show that now rather than after the refresh.
-            if let i = thread.firstIndex(where: { $0.id == photo.id }), thread[i].openedAt == nil {
-                withAnimation(Self.motion) {
-                    thread[i] = PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: .now, play: photo.play, save: photo.save)
-                }
-            }
             return image
         } catch {
+            if marked, unsentOpens[photo.id] == nil, let i = thread.firstIndex(where: { $0.id == photo.id }) {
+                withAnimation(Self.motion) { thread[i] = photo }
+            }
             alert = describe(error)
             return nil
         }
@@ -473,18 +585,6 @@ final class AppModel {
             return "Can't reach Complice. Check your internet connection."
         }
         return error.localizedDescription
-    }
-}
-
-/// Inline notice for refresh failures, at the top of the Mood tab. The chat shows `ConnectionBanner`.
-struct ConnectionNotice: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        if let problem = model.connectionProblem {
-            Label(problem, image: "ph.wifi-slash")
-                .foregroundStyle(.orange)
-        }
     }
 }
 

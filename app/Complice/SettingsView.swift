@@ -110,6 +110,7 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
     @State private var confirmLeave = false
     @State private var invite: String?
+    @State private var makingInvite = false
     @Environment(AppModel.self) private var model
 
     /// Set once the partner's phone has joined; until then the setup code is what they need.
@@ -132,9 +133,22 @@ struct SettingsView: View {
                                 .textSelection(.enabled)
                             ShareLink("Send Invite to \(partner)", item: invite)
                         } else {
-                            Button("New Invite for \(partner)'s Phone") {
-                                Task { invite = await model.makeInvite() }
+                            // The code comes from the server, so this can't be optimistic: it
+                            // shows it's working instead of looking like the tap did nothing.
+                            Button {
+                                makingInvite = true
+                                Task {
+                                    invite = await model.makeInvite()
+                                    makingInvite = false
+                                }
+                            } label: {
+                                HStack {
+                                    Text("New Invite for \(partner)'s Phone")
+                                    Spacer()
+                                    if makingInvite { ProgressView() }
+                                }
                             }
+                            .disabled(makingInvite)
                         }
                     } header: {
                         Text("Partner's Phone")
