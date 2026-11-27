@@ -8,6 +8,8 @@ enum Payload: Codable {
     /// The AES-256-GCM key of a photo the server stores encrypted under `id`.
     case photoKey(id: String, key: Data)
     case message(ChatMessage)
+    /// The partner's phone confirming my messages or photos; older builds ignore it.
+    case receipt(kind: ReceiptKind, ids: [String])
 }
 
 enum ChannelError: LocalizedError {
@@ -206,6 +208,7 @@ enum SecureChannel {
             return (done, changed || store.state.pendingIdentity != nil)
         }
         if !done.isEmpty { try await API.ackInbox(done) }
+        try? await sendReceipts() // queued again on failure, so the next receive retries
         return changed
     }
 
@@ -229,8 +232,25 @@ enum SecureChannel {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
-        case .message(let message): state.addMessage(message)
+        case .message(let message): state.receive(message)
+        case .receipt(let kind, let ids): state.apply(kind, ids, now: .now)
         }
+    }
+
+    /// Sends the queued receipts, delivered before seen; they leave the queue once the server has them.
+    static func sendReceipts() async throws {
+        let pending = try withState { $0.state.unsentReceipts ?? [] }
+        for kind in ReceiptKind.allCases {
+            let ids = pending.filter { $0.kind == kind }.map(\.id)
+            if !ids.isEmpty { try await send(.receipt(kind: kind, ids: ids)) }
+        }
+        try withState { $0.state.unsentReceipts?.removeAll { pending.contains($0) } }
+    }
+
+    /// Tells the partner's phone I opened their photo.
+    static func photoOpened(_ id: String) async throws {
+        try withState { $0.state.queue(.opened, [id]) }
+        try await sendReceipts()
     }
 
     // MARK: Trust
@@ -241,10 +261,17 @@ enum SecureChannel {
         var identityChanged: Bool
         var partnerMood: Mood?
         var messages: [ChatMessage]
+        /// My photos the partner's phone confirmed opening.
+        var photosOpened: [String: Date]
+        var partnerSendsReceipts: Bool
     }
 
     static func status() throws -> Status {
-        try withState { Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil, partnerMood: $0.state.partnerMood, messages: $0.state.messages ?? []) }
+        try withState {
+            Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil,
+                   partnerMood: $0.state.partnerMood, messages: $0.state.messages ?? [],
+                   photosOpened: $0.state.openedByPartner ?? [:], partnerSendsReceipts: $0.state.partnerSendsReceipts == true)
+        }
     }
 
     /// The 60-digit safety number both phones show; equal digits mean no one is in the middle.
@@ -276,11 +303,21 @@ enum SecureChannel {
     // MARK: Messages
 
     /// Sends through the ratchet, then keeps my copy: the server never stores the conversation.
+    /// My copy starts vanishing when the partner's receipt says they saw it.
     static func sendMessage(_ message: ChatMessage) async throws {
         try await send(.message(message))
-        var mine = message
-        mine.seenAt = .now // my copy starts vanishing at once
-        try withState { $0.state.addMessage(mine) }
+        try withState { store in
+            var mine = message
+            // shortcut: a partner on a build without receipts never confirms, so my copy vanishes from sending,
+            // as before. Remove once both phones send receipts.
+            if store.state.partnerSendsReceipts != true { mine.seenAt = .now }
+            store.state.addMessage(mine)
+        }
+    }
+
+    /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
+    static func resend(_ message: ChatMessage) async throws {
+        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play)))
     }
 
     /// Marks `seen` as shown on screen and deletes vanished messages; returns what's left.

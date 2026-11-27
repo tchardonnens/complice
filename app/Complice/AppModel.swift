@@ -136,7 +136,14 @@ final class AppModel {
             async let photos = API.thread()
             async let playState = API.play()
             let (serverThread, newPlay) = try await (photos, playState)
+            let newSecurity = try SecureChannel.status()
             var newThread = serverThread.map { photo in
+                // My photo shows opened only once their phone confirms it, not on the server's word.
+                // shortcut: a partner on a build without receipts never confirms, so the server's word counts
+                // until they do. Remove once both phones send receipts.
+                if photo.from == me, newSecurity.partnerSendsReceipts {
+                    return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: newSecurity.photosOpened[photo.id], play: photo.play, save: photo.save)
+                }
                 guard photo.openedAt == nil, let opened = unsentOpens[photo.id] else { return photo }
                 return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: opened, play: photo.play, save: photo.save)
             }
@@ -144,7 +151,6 @@ final class AppModel {
             let listed = Set(newThread.map(\.id))
             justSent.removeAll { $0.at < started || listed.contains($0.id) }
             newThread += justSent
-            let newSecurity = try SecureChannel.status()
             // Keys of photos that can no longer be opened go, so not even this phone can decrypt them.
             try SecureChannel.forgetPhotoKeys(Set(newThread.filter { $0.from == me || ($0.openedAt != nil && !($0.play == true && newPlay.state == "on")) }.map(\.id)))
             show(newSecurity.messages, animation: Self.motion)
@@ -387,6 +393,23 @@ final class AppModel {
         }
     }
 
+    func isSending(_ message: ChatMessage) -> Bool { sendingIDs.contains(message.id) }
+
+    /// When I last sent an unconfirmed message again, so it doesn't offer Resend again at once.
+    var resentAt: [String: Date] = [:]
+
+    /// Sends my message again when their phone hasn't confirmed it, say because it couldn't decrypt it.
+    func resend(_ message: ChatMessage) async {
+        resentAt[message.id] = .now
+        do {
+            try await SecureChannel.resend(message)
+            sentCount += 1
+        } catch {
+            resentAt[message.id] = nil
+            fail("Your message wasn't sent again", error, retry: { [weak self] in await self?.resend(message) })
+        }
+    }
+
     /// Shows the stored messages plus any still sending. When only "seen" stamps changed, nothing
     /// moves on screen, so it updates without an animation instead of re-animating the whole list.
     private func show(_ stored: [ChatMessage], animation: Animation) {
@@ -403,8 +426,9 @@ final class AppModel {
     /// Messages shown on screen since the last tick; they start vanishing from then.
     private var newlySeen: Set<String> = []
 
+    /// Only theirs: mine start vanishing when their phone says they saw it.
     func saw(_ message: ChatMessage) {
-        if message.seenAt == nil { newlySeen.insert(message.id) }
+        if message.seenAt == nil, message.from != me { newlySeen.insert(message.id) }
     }
 
     /// Runs every second while the conversation is on screen: stamps what was seen, drops what vanished.
@@ -413,6 +437,7 @@ final class AppModel {
         newlySeen = []
         guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn) else { return }
         show(kept, animation: Self.vanish)
+        if !seen.isEmpty { Task { try? await SecureChannel.sendReceipts() } }
     }
 
     /// A "Sending…" tile appears at once, before the photo has even been read (one from iCloud can
@@ -534,11 +559,17 @@ final class AppModel {
 
     /// The photo's JPEG, opening it: decrypted from the preloaded copy when there is one (then the
     /// server is told just after), otherwise fetched, which opens it on the server.
+    /// The first open also tells the sender's phone, end to end.
     private func openedData(_ photo: PhotoInfo) async throws -> Data {
-        guard let sealed = preloaded.removeValue(forKey: photo.id) else { return try await SecureChannel.openPhoto(photo) }
-        let data = try await SecureChannel.openPhoto(photo, sealed: sealed)
-        unsentOpens[photo.id] = .now
-        Task { await sendUnsentOpens() }
+        let data: Data
+        if let sealed = preloaded.removeValue(forKey: photo.id) {
+            data = try await SecureChannel.openPhoto(photo, sealed: sealed)
+            unsentOpens[photo.id] = .now
+            Task { await sendUnsentOpens() }
+        } else {
+            data = try await SecureChannel.openPhoto(photo)
+        }
+        if photo.openedAt == nil { Task { try? await SecureChannel.photoOpened(photo.id) } }
         return data
     }
 

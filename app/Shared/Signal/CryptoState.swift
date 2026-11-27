@@ -31,6 +31,14 @@ struct CryptoState: Codable {
     var messages: [ChatMessage]?
     /// The key that signs this phone's requests to the server; nil until first used.
     var device: DeviceKey?
+    /// Receipts for the partner not sent yet; they go with the next send.
+    var unsentReceipts: [Receipt]?
+    /// Ids of every message received lately, so one sent again isn't shown again after it vanished.
+    var received: [String]?
+    /// My photos the partner's receipt says they opened, with when it arrived.
+    var openedByPartner: [String: Date]?
+    /// A receipt has arrived: the partner's app sends them, so mine wait for theirs.
+    var partnerSendsReceipts: Bool?
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
     static func generate() throws -> CryptoState {
@@ -72,10 +80,48 @@ struct CryptoState: Codable {
         messages = Array(all.suffix(2000))
     }
 
-    /// Stamps newly shown messages, then deletes the ones that have vanished.
+    /// A message from the partner: kept and confirmed delivered. One already received (sent again
+    /// because my receipt hadn't reached them) is only confirmed again, seen too if it was.
+    mutating func receive(_ message: ChatMessage) {
+        if received?.contains(message.id) == true {
+            let shown = messages?.first { $0.id == message.id }
+            queue(shown.map { $0.seenAt == nil ? .delivered : .seen } ?? .seen, [message.id]) // gone means it was seen
+            return
+        }
+        addMessage(message)
+        received = Array(((received ?? []) + [message.id]).suffix(2000))
+        queue(.delivered, [message.id])
+    }
+
+    mutating func queue(_ kind: ReceiptKind, _ ids: [String]) {
+        unsentReceipts = (unsentReceipts ?? []) + ids.map { Receipt(kind: kind, id: $0) }
+    }
+
+    /// The partner's phone confirms what I sent. Seen implies delivered.
+    mutating func apply(_ kind: ReceiptKind, _ ids: [String], now: Date) {
+        partnerSendsReceipts = true
+        let ids = Set(ids)
+        if kind == .opened {
+            var opened = openedByPartner ?? [:]
+            for id in ids where opened[id] == nil { opened[id] = now }
+            if opened.count > 500 { opened = Dictionary(uniqueKeysWithValues: opened.sorted { $0.value > $1.value }.prefix(500).map { ($0.key, $0.value) }) }
+            openedByPartner = opened
+            return
+        }
+        guard var all = messages else { return }
+        for i in all.indices where ids.contains(all[i].id) {
+            all[i].deliveredAt = all[i].deliveredAt ?? now
+            if kind == .seen { all[i].seenAt = all[i].seenAt ?? now }
+        }
+        messages = all
+    }
+
+    /// Stamps newly shown messages (queueing their seen receipts), then deletes the ones that have vanished.
     mutating func updateMessages(seen: Set<String>, playOn: Bool, now: Date) {
         guard var all = messages else { return }
-        for i in all.indices where all[i].seenAt == nil && seen.contains(all[i].id) { all[i].seenAt = now }
+        let stamped = all.indices.filter { all[$0].seenAt == nil && seen.contains(all[$0].id) }
+        for i in stamped { all[i].seenAt = now }
+        if !stamped.isEmpty { queue(.seen, stamped.map { all[$0].id }) }
         all.removeAll { hasVanished(seenAt: $0.seenAt, play: $0.play, playOn: playOn, now: now) }
         messages = all
     }
@@ -84,6 +130,11 @@ struct CryptoState: Codable {
         processed.append(id)
         if processed.count > 500 { processed.removeFirst(processed.count - 500) }
     }
+}
+
+struct Receipt: Codable, Equatable {
+    let kind: ReceiptKind
+    let id: String
 }
 
 /// This phone's Ed25519 key with the server (raw private key), and whether it has joined the couple.

@@ -21,9 +21,24 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     let at: Date
     /// Sent during Play Mood: it stays until Play Mood ends.
     var play = false
-    /// When this phone first showed it (my own: when I sent it). Never sent to the partner.
+    /// Theirs: when this phone first showed it. Mine: when their receipt said they saw it.
     var seenAt: Date? = nil
+    /// Mine only: when their receipt said it reached their phone.
+    var deliveredAt: Date? = nil
 }
+
+/// What the partner's phone confirms, end to end, about something I sent. The server can't forge one.
+enum ReceiptKind: String, Codable, CaseIterable {
+    /// The message decrypted on their phone.
+    case delivered
+    /// The message was on their screen; its 30 s start.
+    case seen
+    /// They opened the photo.
+    case opened
+}
+
+/// My message, still not confirmed delivered this long after sending: offer to send it again.
+let undeliveredAfter: TimeInterval = 60
 
 /// How long a message or photo lasts once it's been seen.
 let vanishAfter: TimeInterval = 30

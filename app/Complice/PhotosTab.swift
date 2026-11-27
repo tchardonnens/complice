@@ -85,6 +85,7 @@ struct PhotosTab: View {
                             NotificationNotice()
                         }
                         let entries = entries
+                        let lastMine = model.messages.last { $0.from == model.me }?.id
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                             let previous = index > 0 ? entries[index - 1] : nil
                             if previous.map({ !Calendar.current.isDate($0.at, inSameDayAs: entry.at) }) ?? true {
@@ -96,7 +97,7 @@ struct PhotosTab: View {
                                     .id(entry.id)
                                     .transition(tileTransition(mine: photo.from == model.me))
                             case .message(let message):
-                                MessageBubble(message: message, mine: message.from == model.me, sendSpace: sendSpace)
+                                MessageBubble(message: message, mine: message.from == model.me, showStatus: message.id == lastMine, sendSpace: sendSpace)
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
                                     .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
@@ -330,22 +331,74 @@ private extension View {
 private struct MessageBubble: View {
     let message: ChatMessage
     let mine: Bool
+    /// My newest message says how far it got; an older one only if it may not have arrived.
+    let showStatus: Bool
     /// Shared with the message field, so a message I send flies from there to here.
     let sendSpace: Namespace.ID
 
     var body: some View {
         HStack {
             if mine { Spacer(minLength: 60) }
-            BubbleText(text: message.text, mine: mine)
-                .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
-                .contextMenu {
-                    Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
-                    Text(message.at, format: .dateTime.hour().minute())
-                }
-                .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
+            VStack(alignment: .trailing, spacing: 3) {
+                bubble
+                if mine { MessageStatus(message: message, always: showStatus) }
+            }
             if !mine { Spacer(minLength: 60) }
         }
         .padding(.top, 6)
+    }
+
+    private var bubble: some View {
+        BubbleText(text: message.text, mine: mine)
+            .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
+            .contextMenu {
+                Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                Text(message.at, format: .dateTime.hour().minute())
+            }
+            .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
+    }
+}
+
+/// Under my message: Sending…, Sent, Delivered or Seen, each confirmed by their phone, not the
+/// server. Still unconfirmed after a minute, it says so and offers to send it again.
+private struct MessageStatus: View {
+    @Environment(AppModel.self) private var model
+    let message: ChatMessage
+    let always: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            let late = isLate(at: context.date)
+            if always || late {
+                HStack(spacing: 6) {
+                    Text(late ? "Not delivered yet" : label)
+                    if late {
+                        Button("Resend") { Task { await model.resend(message) } }
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 6)
+                .transition(.opacity)
+            }
+        }
+        .animation(AppModel.motion, value: label)
+    }
+
+    private var receipts: Bool { model.security?.partnerSendsReceipts == true }
+
+    private var label: String {
+        if model.isSending(message) { return "Sending…" }
+        guard receipts else { return "Sent" }
+        if message.seenAt != nil { return "Seen" }
+        return message.deliveredAt != nil ? "Delivered" : "Sent"
+    }
+
+    private func isLate(at now: Date) -> Bool {
+        guard receipts, message.deliveredAt == nil, !model.isSending(message) else { return false }
+        return now.timeIntervalSince(model.resentAt[message.id] ?? message.at) > undeliveredAfter
     }
 }
 

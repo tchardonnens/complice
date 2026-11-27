@@ -18,6 +18,55 @@ final class EndToEndTests: XCTestCase {
         SecureChannel.stateURL = dir.appending(path: "\(name).json")
     }
 
+    func testReceiptsFromThePartnersPhoneMarkDeliveredSeenAndOpened() async throws {
+        be("Tom"); try await SecureChannel.publishKeys()
+        be("Bella"); try await SecureChannel.publishKeys()
+        let mine = { try XCTUnwrap(SecureChannel.status().messages.first { $0.from == "Bella" }) }
+
+        // Before any receipt, Tom could be on an older build: my copy vanishes from sending, as before.
+        try await SecureChannel.sendMessage(ChatMessage(id: "m1", from: "Bella", text: "one", at: .now))
+        XCTAssertNotNil(try mine().seenAt)
+        be("Tom"); try await SecureChannel.receive()
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertTrue(try SecureChannel.status().partnerSendsReceipts)
+        XCTAssertNotNil(try mine().deliveredAt, "delivered: Tom's phone decrypted it")
+        _ = try SecureChannel.updateMessages(seen: [], playOn: false)
+
+        // Now my copy waits for Tom's phone: sent, then delivered, then seen.
+        let m2 = ChatMessage(id: "m2", from: "Bella", text: "two", at: .now)
+        try await SecureChannel.sendMessage(m2)
+        let two = { try XCTUnwrap(SecureChannel.status().messages.first { $0.id == "m2" }) }
+        XCTAssertNil(try two().seenAt, "not vanishing until Tom has seen it")
+        XCTAssertNil(try two().deliveredAt)
+        be("Tom"); try await SecureChannel.receive()
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertNotNil(try two().deliveredAt)
+        XCTAssertNil(try two().seenAt)
+
+        // Sent again (as Resend does): Tom's phone shows it once and confirms again.
+        try await SecureChannel.resend(m2)
+        be("Tom")
+        try await SecureChannel.receive()
+        XCTAssertEqual(try SecureChannel.status().messages.filter { $0.id == "m2" }.count, 1)
+        _ = try SecureChannel.updateMessages(seen: ["m2"], playOn: false)
+        try await SecureChannel.sendReceipts()
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertNotNil(try two().seenAt, "seen: Tom had it on screen, so its 30 s start here too")
+
+        // A photo: opened only once Tom's phone says so.
+        let p1 = UUID().uuidString
+        let (sealed, key) = try PhotoCrypto.seal(Data("photo".utf8))
+        try await SecureChannel.send(.photoKey(id: p1, key: key))
+        try await API.sendPhoto(sealed: sealed, id: p1)
+        be("Tom"); try await SecureChannel.receive()
+        _ = try await API.openPhoto(p1)
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertNil(try SecureChannel.status().photosOpened[p1], "the server knowing isn't enough")
+        be("Tom"); try await SecureChannel.photoOpened(p1)
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertNotNil(try SecureChannel.status().photosOpened[p1])
+    }
+
     func testMoodsAndPhotosTravelEndToEndAndAChangedIdentityBlocksUntilAccepted() async throws {
         be("Tom"); try await SecureChannel.publishKeys()
         be("Bella"); try await SecureChannel.publishKeys()
@@ -43,7 +92,7 @@ final class EndToEndTests: XCTestCase {
         try await SecureChannel.receive()
         XCTAssertEqual(try SecureChannel.status().messages.map(\.text), ["hi Tom", "hi Bella"])
         XCTAssertEqual(try SecureChannel.status().messages.first?.id, hi.id)
-        XCTAssertNotNil(try SecureChannel.status().messages.first?.seenAt, "my own copy starts vanishing when sent")
+        XCTAssertNotNil(try SecureChannel.status().messages.first?.deliveredAt, "Tom's phone confirmed my first message")
         XCTAssertNil(try SecureChannel.status().messages.last?.seenAt, "a received message waits until it's shown")
         XCTAssertEqual(try SecureChannel.status().messages.last?.play, true, "the Play Mood flag travels with it")
 
