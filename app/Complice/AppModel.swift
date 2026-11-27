@@ -369,7 +369,7 @@ final class AppModel {
         else { return }
         fetchingBackdrop = newest.id
         defer { fetchingBackdrop = nil }
-        guard let data = try? await SecureChannel.openPhoto(newest), let image = UIImage(data: data) else { return }
+        guard let data = try? await SecureChannel.openPhoto(newest), let image = await decoded(data) else { return }
         // Play Mood may have ended, or I sent something newer, while it downloaded.
         guard playOn, photoBackdrops, newest.at > backdrop?.at ?? .distantPast else { return }
         withAnimation(Self.motion) {
@@ -384,7 +384,7 @@ final class AppModel {
     func open(_ photo: PhotoInfo) async -> UIImage? {
         defer { Task { await refresh() } }
         do {
-            guard let image = UIImage(data: try await SecureChannel.openPhoto(photo)) else {
+            guard let image = await decoded(try await SecureChannel.openPhoto(photo)) else {
                 alert = "That photo couldn't be shown."
                 return nil
             }
@@ -399,6 +399,13 @@ final class AppModel {
             alert = describe(error)
             return nil
         }
+    }
+
+    /// The photo decoded off the main thread. A plain `UIImage(data:)` decodes the JPEG on the
+    /// main thread the first time it's drawn, which stalled the viewer as it opened.
+    func decoded(_ data: Data) async -> UIImage? {
+        guard let image = UIImage(data: data) else { return nil }
+        return await image.byPreparingForDisplay() ?? image
     }
 
     private func describe(_ error: Error) -> String {

@@ -10,6 +10,9 @@ struct PhotosTab: View {
     @State private var showCamera = false
     @State private var picked: PhotosPickerItem?
     @State private var viewing: Viewing?
+    /// Why the photo couldn't be shown; told once the viewer has closed, since an alert can't
+    /// appear over it.
+    @State private var failedToOpen: String?
     @State private var draft = ""
     /// The message being sent, drawn as a bubble over the field for one frame, so it can fly from
     /// there into the conversation (see `send`).
@@ -64,9 +67,10 @@ struct PhotosTab: View {
         let text: String
     }
 
+    /// The viewer opens on tap and the photo arrives while it slides up; `image` is nil until then.
     struct Viewing: Identifiable {
         let id = UUID()
-        let image: UIImage
+        var image: UIImage?
         let from: String
         let replayable: Bool
     }
@@ -88,7 +92,7 @@ struct PhotosTab: View {
                             }
                             switch entry {
                             case .photo(let photo):
-                                PhotoTile(photo: photo, mine: photo.from == model.me) { await open(photo) }
+                                PhotoTile(photo: photo, mine: photo.from == model.me) { await open(photo, preview: $0) }
                                     .id(entry.id)
                                     .transition(tileTransition(mine: photo.from == model.me))
                             case .message(let message):
@@ -170,7 +174,10 @@ struct PhotosTab: View {
                 }
                 .ignoresSafeArea()
             }
-            .fullScreenCover(item: $viewing) { photo in
+            .fullScreenCover(item: $viewing, onDismiss: {
+                if let failedToOpen { model.alert = failedToOpen }
+                failedToOpen = nil
+            }) { photo in
                 ViewOnce(image: photo.image, from: photo.from, replayable: photo.replayable) { viewing = nil }
             }
         }
@@ -267,10 +274,23 @@ struct PhotosTab: View {
         Task { if !(await model.deliver(pending)) && draft.isEmpty { draft = pending.text } }
     }
 
-    private func open(_ photo: PhotoInfo) async {
+    /// Opens the viewer at once and fetches the photo while it slides up, instead of fetching first.
+    /// A Play Mood photo that's already on screen (its tile's preview, or the backdrop) isn't
+    /// fetched again: it can be viewed again anyway, so the copy in memory is shown straight away.
+    private func open(_ photo: PhotoInfo, preview: UIImage?) async {
         let replayable = photo.play == true && model.playOn
-        if let image = await model.open(photo) {
-            viewing = Viewing(image: image, from: photo.from, replayable: replayable)
+        let backdrop = model.backdrop.flatMap { $0.id == photo.id ? $0.image : nil }
+        let shown = Viewing(image: replayable ? preview ?? backdrop : nil, from: photo.from, replayable: replayable)
+        viewing = shown
+        guard shown.image == nil else { return }
+        let image = await model.open(photo)
+        guard viewing?.id == shown.id else { return } // closed while it loaded
+        if let image {
+            viewing?.image = image
+        } else {
+            failedToOpen = model.alert
+            model.alert = nil
+            viewing = nil
         }
     }
 }
@@ -490,7 +510,8 @@ private struct PhotoTile: View {
     @Environment(AppModel.self) private var model
     let photo: PhotoInfo
     let mine: Bool
-    let open: () async -> Void
+    /// Given the preview when there is one, so the viewer can show it without fetching it again.
+    let open: (UIImage?) async -> Void
     @State private var preview: UIImage?
 
     private var isPlay: Bool { photo.play == true }
@@ -502,7 +523,7 @@ private struct PhotoTile: View {
         HStack {
             if mine { Spacer(minLength: 0) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 6) {
-                Button { Task { await open() } } label: { square }
+                Button { Task { await open(previewable ? preview : nil) } } label: { square }
                     .buttonStyle(.plain)
                     .allowsHitTesting(canOpen) // not .disabled: that would dim the tile to grey
                     .accessibilityLabel(accessibilityText)
@@ -516,7 +537,7 @@ private struct PhotoTile: View {
         .animation(AppModel.motion, value: model.playOn)
         .task(id: previewable) {
             guard previewable else { preview = nil; return }
-            if let data = try? await SecureChannel.openPhoto(photo) { preview = UIImage(data: data) }
+            if let data = try? await SecureChannel.openPhoto(photo) { preview = await model.decoded(data) }
         }
     }
 
@@ -705,9 +726,11 @@ private struct Camera: UIViewControllerRepresentable {
     }
 }
 
-/// Full-screen viewer; the image exists only in memory and is gone when this closes.
+/// Full-screen viewer; the image exists only in memory and is gone when this closes. It opens
+/// before the photo has arrived (`image` nil), shows a spinner until then, and fades
+/// the photo in; the view-once countdown starts only once the photo is showing.
 private struct ViewOnce: View {
-    let image: UIImage
+    let image: UIImage?
     let from: String
     let replayable: Bool
     let close: () -> Void
@@ -719,11 +742,20 @@ private struct ViewOnce: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CaptureProof(image: image)
-                .ignoresSafeArea()
-                .modifier(Vanish(progress: vanished ? 1 : 0, anchor: .center, motion: !reduceMotion))
-                .accessibilityLabel("Photo from \(from)")
+            if let image {
+                CaptureProof(image: image)
+                    .ignoresSafeArea()
+                    .modifier(Vanish(progress: vanished ? 1 : 0, anchor: .center, motion: !reduceMotion))
+                    .accessibilityLabel("Photo from \(from)")
+                    .transition(.opacity)
+            } else {
+                ProgressView()
+                    .tint(.white)
+                    .controlSize(.large)
+                    .accessibilityLabel("Loading photo")
+            }
         }
+        .animation(.easeOut(duration: 0.2), value: image != nil)
         .overlay(alignment: .top) {
             HStack {
                 Text("From \(from)").font(.headline).foregroundStyle(.white)
@@ -739,7 +771,9 @@ private struct ViewOnce: View {
         }
         .overlay(alignment: .bottom) {
             Group {
-                if replayable {
+                if image == nil {
+                    EmptyView()
+                } else if replayable {
                     Text("Play Mood: you can view it again.")
                 } else {
                     Text("Gone in \(Text(timerInterval: opened...opened.addingTimeInterval(vanishAfter), countsDown: true))")
@@ -750,10 +784,13 @@ private struct ViewOnce: View {
                 .padding()
         }
         .contentShape(.rect)
-        .onTapGesture(perform: close)
+        // Not while it's loading: a stray second tap on the tile would close it, and a view-once
+        // photo is used up by then. The close button still works for a slow connection.
+        .onTapGesture { if image != nil { close() } }
         .statusBarHidden()
-        .task {
-            guard !replayable else { return }
+        .task(id: image != nil) {
+            guard image != nil, !replayable else { return }
+            opened = .now
             try? await Task.sleep(for: .seconds(vanishAfter))
             guard !Task.isCancelled else { return }
             withAnimation(AppModel.vanish) { vanished = true }
