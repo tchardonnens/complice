@@ -36,10 +36,22 @@ struct PhotosTab: View {
     }
 
     private var entries: [Entry] {
-        let photos = model.thread.filter {
-            !hasVanished(seenAt: $0.openedAt, play: $0.play == true, playOn: model.playOn, now: now)
-        }
+        let photos = model.thread.filter { !isGone($0, at: now) }
         return (photos.map(Entry.photo) + model.messages.map(Entry.message)).sorted { $0.at < $1.at }
+    }
+
+    private func isGone(_ photo: PhotoInfo, at date: Date) -> Bool {
+        hasVanished(seenAt: photo.openedAt, play: photo.play == true, playOn: model.playOn, now: date)
+    }
+
+    /// Moves the clock on; when that makes a photo disappear, it dissolves instead of blinking out.
+    private func advanceClock() {
+        let next = Date.now
+        if model.thread.contains(where: { isGone($0, at: next) && !isGone($0, at: now) }) {
+            withAnimation(AppModel.vanish) { now = next }
+        } else {
+            now = next
+        }
     }
 
     struct Viewing: Identifiable {
@@ -82,7 +94,7 @@ struct PhotosTab: View {
                         ForEach(model.uploads) { upload in
                             UploadTile(upload: upload)
                                 .id(upload.id)
-                                .transition(tileTransition(mine: true))
+                                .transition(tileTransition(mine: true, vanishes: false))
                         }
                     }
                     .padding(.horizontal, 10)
@@ -99,7 +111,7 @@ struct PhotosTab: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
             .task {
                 while !Task.isCancelled {
-                    now = .now
+                    advanceClock()
                     model.tickMessages()
                     try? await Task.sleep(for: .seconds(1))
                 }
@@ -141,10 +153,13 @@ struct PhotosTab: View {
         model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
     }
 
-    private func tileTransition(mine: Bool) -> AnyTransition {
-        reduceMotion ? .opacity : .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.9, anchor: mine ? .bottomTrailing : .bottomLeading)).combined(with: .opacity),
-            removal: .opacity
+    /// Tiles slide in from the bottom and dissolve when they vanish. An upload tile `vanishes: false`:
+    /// it just fades as the real photo takes its place.
+    private func tileTransition(mine: Bool, vanishes: Bool = true) -> AnyTransition {
+        let anchor: UnitPoint = mine ? .bottomTrailing : .bottomLeading
+        return reduceMotion ? .opacity : .asymmetric(
+            insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.9, anchor: anchor)).combined(with: .opacity),
+            removal: vanishes ? .vanish(toward: mine ? .trailing : .leading) : .opacity
         )
     }
 
@@ -193,6 +208,30 @@ struct PhotosTab: View {
         if let image = await model.open(photo) {
             viewing = Viewing(image: image, from: photo.from, replayable: replayable)
         }
+    }
+}
+
+/// Disappearing: blurs, shrinks toward its side of the screen, drifts up and fades out, like smoke.
+/// Without `motion` (Reduce Motion) it only fades.
+private struct Vanish: ViewModifier {
+    let progress: CGFloat
+    let anchor: UnitPoint
+    var motion = true
+
+    func body(content: Content) -> some View {
+        let amount = motion ? progress : 0
+        content
+            .blur(radius: 14 * amount)
+            .scaleEffect(1 - 0.35 * amount, anchor: anchor)
+            .offset(y: -24 * amount)
+            .opacity(1 - progress)
+    }
+}
+
+private extension AnyTransition {
+    /// What a seen message or opened photo does as it goes.
+    static func vanish(toward anchor: UnitPoint = .center) -> AnyTransition {
+        .modifier(active: Vanish(progress: 1, anchor: anchor), identity: Vanish(progress: 0, anchor: anchor))
     }
 }
 
@@ -575,13 +614,17 @@ private struct ViewOnce: View {
     let from: String
     let replayable: Bool
     let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var opened = Date.now
+    /// Set when time is up, so the photo dissolves before the viewer closes.
+    @State private var vanished = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             CaptureProof(image: image)
                 .ignoresSafeArea()
+                .modifier(Vanish(progress: vanished ? 1 : 0, anchor: .center, motion: !reduceMotion))
                 .accessibilityLabel("Photo from \(from)")
         }
         .overlay(alignment: .top) {
@@ -615,6 +658,9 @@ private struct ViewOnce: View {
         .task {
             guard !replayable else { return }
             try? await Task.sleep(for: .seconds(vanishAfter))
+            guard !Task.isCancelled else { return }
+            withAnimation(AppModel.vanish) { vanished = true }
+            try? await Task.sleep(for: .seconds(reduceMotion ? 0.2 : AppModel.vanishDuration))
             close()
         }
     }

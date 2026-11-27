@@ -42,6 +42,14 @@ final class AppModel {
         UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.2) : .snappy
     }
 
+    /// How long a seen message or opened photo takes to dissolve away.
+    static let vanishDuration: TimeInterval = 0.7
+
+    /// A slow dissolve for what disappears, or the same short crossfade when Reduce Motion is on.
+    static var vanish: Animation {
+        UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.2) : .easeIn(duration: vanishDuration)
+    }
+
     func refresh() async {
         do {
             try await SecureChannel.publishKeys()
@@ -245,7 +253,7 @@ final class AppModel {
         guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn), kept != messages else { return }
         // Keep an optimistic message that's still sending; it isn't stored yet.
         let sending = messages.filter { message in message.from == me && !kept.contains { $0.id == message.id } }
-        withAnimation(Self.motion) { messages = kept + sending }
+        withAnimation(Self.vanish) { messages = kept + sending }
     }
 
     /// A "Sending…" bubble with a thumbnail appears at once and gives way to the real photo.
