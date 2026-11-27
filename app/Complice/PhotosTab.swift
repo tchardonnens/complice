@@ -141,8 +141,6 @@ struct PhotosTab: View {
                             .transition(.opacity)
                     }
                     composer
-                        .disabled(model.catchingUp != nil)
-                        .opacity(model.catchingUp != nil ? 0.5 : 1)
                 }
                 .animation(AppModel.motion, value: model.catchingUp)
             }
@@ -232,6 +230,9 @@ struct PhotosTab: View {
                     Image("ph.paper-plane-tilt").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
                 }
                 .accessibilityLabel("Send")
+                // While catching up only Send waits: disabling the field would drop the keyboard.
+                .disabled(model.catchingUp != nil)
+                .opacity(model.catchingUp != nil ? 0.5 : 1)
                 .transition(.scale.combined(with: .opacity))
             } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
@@ -253,7 +254,7 @@ struct PhotosTab: View {
     /// carries it from the field to its place. With Reduce Motion it just fades in.
     private func send() {
         let text = trimmedDraft
-        guard !text.isEmpty, flying == nil else { return }
+        guard !text.isEmpty, flying == nil, model.catchingUp == nil else { return }
         if reduceMotion {
             let pending = withAnimation(AppModel.motion) {
                 draft = ""

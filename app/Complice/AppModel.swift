@@ -159,7 +159,7 @@ final class AppModel {
             let sync = try await API.sync()
             try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
             try await SecureChannel.receive(sync.inbox, sendingReceipts: false) { [weak self] reading in
-                withAnimation(Self.motion) { self?.readingInbox = reading }
+                self?.setReading(reading)
             }
             let (serverThread, newPlay) = (sync.thread, sync.play)
             if newPlay.state != "on" { previews = [:] }
@@ -242,6 +242,21 @@ final class AppModel {
 
     /// The server's inbox is being read after the app was closed: the conversation is catching up.
     var readingInbox = false
+    @ObservationIgnored private var reading = false
+
+    /// Says it's catching up only when reading takes a while: a new message or receipt is read at
+    /// once, and flashing the notice for it would move the message field each time.
+    private func setReading(_ on: Bool) {
+        reading = on
+        guard on else {
+            if readingInbox { withAnimation(Self.motion) { readingInbox = false } }
+            return
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            if reading, !readingInbox { withAnimation(Self.motion) { readingInbox = true } }
+        }
+    }
 
     /// "Catching up on 3 messages from Bella…" while what the partner sent is still arriving,
     /// nearby or from the server. The message field waits meanwhile, so nothing is answered out of order.
