@@ -13,6 +13,8 @@ final class Nearby: NSObject {
     private(set) var state = State.off
     /// An envelope from the partner's phone, to decrypt like one from the server.
     @ObservationIgnored var onEnvelope: ((Envelope) -> Void)?
+    /// The link is up: messages that waited can go.
+    @ObservationIgnored var onConnected: (() -> Void)?
 
     private static let service = "complice-near"
     /// Random, so nearby phones never see a name.
@@ -111,7 +113,9 @@ extension Nearby: MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDeleg
         Task { @MainActor in
             guard peer == self.partner, self.state != .off else { return }
             switch change {
-            case .connected: self.state = .connected
+            case .connected:
+                self.state = .connected
+                self.onConnected?()
             case .notConnected: self.state = .found // still in range as far as we know: Connect again (lostPeer says otherwise)
             default: break
             }

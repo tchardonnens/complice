@@ -78,6 +78,7 @@ final class AppModel {
 
     init() {
         nearby.onEnvelope = { [weak self] envelope in Task { await self?.receivedNearby(envelope) } }
+        nearby.onConnected = { [weak self] in Task { await self?.flushOutbox() } }
         SecureChannel.direct = { [nearby] kind, body in await nearby.send(kind: kind, body: body) }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
@@ -138,7 +139,9 @@ final class AppModel {
         let started = Date.now
         do {
             try await SecureChannel.publishKeys()
-            try await SecureChannel.receive()
+            try await SecureChannel.receive { [weak self] reading in
+                withAnimation(Self.motion) { self?.readingInbox = reading }
+            }
             async let photos = API.thread()
             async let playState = API.play()
             let (serverThread, newPlay) = try await (photos, playState)
@@ -170,6 +173,7 @@ final class AppModel {
                 connectionProblem = nil
             }
             preload(newThread)
+            await flushOutbox()
             await updateBackdrop()
             WidgetCenter.shared.reloadAllTimelines()
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
@@ -187,12 +191,35 @@ final class AppModel {
 
     /// Something from the partner's phone nearby: shown without the server.
     private func receivedNearby(_ envelope: Envelope) async {
-        guard (try? await SecureChannel.receiveDirect(envelope)) == true, let status = try? SecureChannel.status() else { return }
+        guard (try? await SecureChannel.receiveDirect(envelope)) == true else { return }
+        showLocal()
+    }
+
+    /// What this phone has, shown without asking the server.
+    private func showLocal() {
+        guard let status = try? SecureChannel.status() else { return }
         show(status.messages, animation: Self.motion)
         withAnimation(Self.motion) {
             partner = status.partnerMood
             security = status
         }
+    }
+
+    /// The server's inbox is being read after the app was closed: the conversation is catching up.
+    var readingInbox = false
+
+    /// "Catching up on 3 messages from Bella…" while what the partner sent is still arriving,
+    /// nearby or from the server. The message field waits meanwhile, so nothing is answered out of order.
+    var catchingUp: String? {
+        if let n = security?.catchingUp, n > 0 { return "Catching up on \(n) message\(n == 1 ? "" : "s") from \(partnerName)…" }
+        return readingInbox ? "Catching up on what \(partnerName) sent…" : nil
+    }
+
+    /// Sends the messages that waited for a connection, nearby or through the server.
+    func flushOutbox() async {
+        guard security?.queued.isEmpty == false else { return }
+        try? await SecureChannel.flushOutbox()
+        showLocal()
     }
 
     /// Tries the server again after a connection problem; the banner shows progress meanwhile.
@@ -400,8 +427,16 @@ final class AppModel {
     func deliver(_ pending: ChatMessage) async -> Bool {
         defer { sendingIDs.remove(pending.id) }
         do {
+            // Behind messages already waiting, so they all arrive in order.
+            if security?.queued.isEmpty == false { throw URLError(.notConnectedToInternet) }
             try await SecureChannel.sendMessage(pending) // same id: the next tick swaps in the stored copy
             sentCount += 1
+            return true
+        } catch where Self.isOffline(error) {
+            // No server and no phone nearby: it waits here and goes on its own when either is back.
+            guard (try? SecureChannel.enqueue(pending)) != nil else { return false }
+            showLocal()
+            Task { await flushOutbox() } // in case the connection is already back
             return true
         } catch {
             withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
@@ -454,6 +489,8 @@ final class AppModel {
         newlySeen = []
         guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn) else { return }
         show(kept, animation: Self.vanish)
+        // A catch-up that stalls stops blocking after a while; re-read so the field comes back.
+        if security?.catchingUp ?? 0 > 0, let status = try? SecureChannel.status() { security = status }
         if !seen.isEmpty { Task { try? await SecureChannel.sendReceipts() } }
     }
 
@@ -627,9 +664,13 @@ final class AppModel {
         return await image.byPreparingForDisplay() ?? image
     }
 
-    private func describe(_ error: Error) -> String {
+    private static func isOffline(_ error: Error) -> Bool {
         let offline: Set<URLError.Code> = [.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .timedOut, .notConnectedToInternet, .networkConnectionLost]
-        if let error = error as? URLError, offline.contains(error.code) {
+        return (error as? URLError).map { offline.contains($0.code) } ?? false
+    }
+
+    private func describe(_ error: Error) -> String {
+        if Self.isOffline(error) {
             return "Can't reach Complice. Check your internet connection."
         }
         return error.localizedDescription

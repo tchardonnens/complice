@@ -100,6 +100,25 @@ final class EndToEndTests: XCTestCase {
         be("Bella")
         _ = try await land()
         XCTAssertNotNil(try SecureChannel.status().messages.first { $0.id == "n1" }?.deliveredAt)
+
+        // Written with no way to send: they wait on Bella's phone, shown, then go in order once Tom is near.
+        radio.air.removeAll()
+        try SecureChannel.enqueue(ChatMessage(id: "q1", from: "Bella", text: "first", at: .now))
+        try SecureChannel.enqueue(ChatMessage(id: "q2", from: "Bella", text: "second", at: .now + 1))
+        XCTAssertEqual(try SecureChannel.status().queued, ["q1", "q2"])
+        XCTAssertEqual(try SecureChannel.status().messages.suffix(2).map(\.id), ["q1", "q2"], "shown while they wait")
+        try await SecureChannel.flushOutbox()
+        XCTAssertEqual(try SecureChannel.status().queued, [])
+        XCTAssertEqual(try SecureChannel.status().messages.filter { $0.id.hasPrefix("q") }.count, 2, "each shown once")
+        XCTAssertEqual(radio.air.count, 3, "what's coming, then the two messages")
+        be("Tom")
+        _ = try await land()
+        XCTAssertEqual(try SecureChannel.status().catchingUp, 2, "Tom's phone knows two are on their way")
+        _ = try await land()
+        XCTAssertEqual(try SecureChannel.status().catchingUp, 1)
+        _ = try await land()
+        XCTAssertEqual(try SecureChannel.status().catchingUp, 0)
+        XCTAssertEqual(try SecureChannel.status().messages.suffix(2).map(\.text), ["first", "second"])
     }
 
     func testMoodsAndPhotosTravelEndToEndAndAChangedIdentityBlocksUntilAccepted() async throws {

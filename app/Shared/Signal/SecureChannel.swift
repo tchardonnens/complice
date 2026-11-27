@@ -10,6 +10,8 @@ enum Payload: Codable {
     case message(ChatMessage)
     /// The partner's phone confirming my messages or photos; older builds ignore it.
     case receipt(kind: ReceiptKind, ids: [String])
+    /// Sent before messages that waited on my phone: the partner's input waits until they're in.
+    case catchUp(ids: [String])
 }
 
 enum ChannelError: LocalizedError {
@@ -188,9 +190,11 @@ enum SecureChannel {
     /// Decrypts everything waiting in the inbox, applies it, and acknowledges it. Returns whether
     /// anything new arrived. Messages from a changed identity stay queued until it's accepted.
     @discardableResult
-    static func receive() async throws -> Bool {
+    static func receive(arriving: (@MainActor (Bool) -> Void)? = nil) async throws -> Bool {
         let envelopes = try await API.inbox()
         guard !envelopes.isEmpty else { return false }
+        await arriving?(true)
+        defer { Task { await arriving?(false) } }
         let (done, changed) = try process(envelopes)
         if !done.isEmpty { try await API.ackInbox(done) }
         try? await sendReceipts() // queued again on failure, so the next receive retries
@@ -252,6 +256,7 @@ enum SecureChannel {
         case .photoKey(let id, let key): state.photoKeys[id] = key
         case .message(let message): state.receive(message)
         case .receipt(let kind, let ids): state.apply(kind, ids, now: .now)
+        case .catchUp(let ids): state.expect(ids, now: .now)
         }
     }
 
@@ -282,13 +287,18 @@ enum SecureChannel {
         /// My photos the partner's phone confirmed opening.
         var photosOpened: [String: Date]
         var partnerSendsReceipts: Bool
+        /// My messages waiting for a connection.
+        var queued: Set<String>
+        /// The partner's announced messages not arrived yet.
+        var catchingUp: Int
     }
 
     static func status() throws -> Status {
         try withState {
             Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil,
-                   partnerMood: $0.state.partnerMood, messages: $0.state.messages ?? [],
-                   photosOpened: $0.state.openedByPartner ?? [:], partnerSendsReceipts: $0.state.partnerSendsReceipts == true)
+                   partnerMood: $0.state.partnerMood, messages: $0.state.shown,
+                   photosOpened: $0.state.openedByPartner ?? [:], partnerSendsReceipts: $0.state.partnerSendsReceipts == true,
+                   queued: Set(($0.state.outbox ?? []).map(\.id)), catchingUp: $0.state.catchingUp(now: .now))
         }
     }
 
@@ -343,7 +353,30 @@ enum SecureChannel {
             // shortcut: a partner on a build without receipts never confirms, so my copy vanishes from sending,
             // as before. Remove once both phones send receipts.
             if store.state.partnerSendsReceipts != true { mine.seenAt = .now }
+            store.state.outbox?.removeAll { $0.id == message.id } // one write, so it's never shown twice
             store.state.addMessage(mine)
+        }
+    }
+
+    /// Keeps a message that can't go now; `flushOutbox` sends it when there's a way.
+    static func enqueue(_ message: ChatMessage) throws {
+        try withState { $0.state.outbox = ($0.state.outbox ?? []) + [message] }
+    }
+
+    nonisolated(unsafe) private static var flushing = false
+
+    /// Sends what waited, oldest first, nearby or through the server: first the list of what's
+    /// coming (so the partner's phone can say it's catching up), then each message. Stops at the
+    /// first that can't go; the rest wait for the next try.
+    static func flushOutbox() async throws {
+        guard !flushing else { return }
+        flushing = true
+        defer { flushing = false }
+        let waiting = try withState { $0.state.outbox ?? [] }
+        guard !waiting.isEmpty else { return }
+        try await send(.catchUp(ids: waiting.map(\.id)))
+        for message in waiting {
+            try await sendMessage(message)
         }
     }
 
@@ -356,7 +389,7 @@ enum SecureChannel {
     static func updateMessages(seen: Set<String>, playOn: Bool) throws -> [ChatMessage] {
         try withState { store in
             store.state.updateMessages(seen: seen, playOn: playOn, now: .now)
-            return store.state.messages ?? []
+            return store.state.shown
         }
     }
 

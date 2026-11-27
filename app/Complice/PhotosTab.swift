@@ -132,8 +132,18 @@ struct PhotosTab: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     ConnectionBanner()
+                    if let catchingUp = model.catchingUp {
+                        Label { Text(catchingUp) } icon: { ProgressView().controlSize(.mini) }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 8)
+                            .transition(.opacity)
+                    }
                     composer
+                        .disabled(model.catchingUp != nil)
+                        .opacity(model.catchingUp != nil ? 0.5 : 1)
                 }
+                .animation(AppModel.motion, value: model.catchingUp)
             }
             .task {
                 while !Task.isCancelled {
@@ -369,7 +379,7 @@ private struct MessageStatus: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             let late = isLate(at: context.date)
-            if always || late {
+            if always || late || queued {
                 HStack(spacing: 6) {
                     Text(late ? "Not delivered yet" : label)
                     if late {
@@ -388,8 +398,10 @@ private struct MessageStatus: View {
     }
 
     private var receipts: Bool { model.security?.partnerSendsReceipts == true }
+    private var queued: Bool { model.security?.queued.contains(message.id) == true }
 
     private var label: String {
+        if queued { return "Waiting for a connection" }
         if model.isSending(message) { return "Sending…" }
         guard receipts else { return "Sent" }
         if message.seenAt != nil { return "Seen" }
@@ -397,7 +409,7 @@ private struct MessageStatus: View {
     }
 
     private func isLate(at now: Date) -> Bool {
-        guard receipts, message.deliveredAt == nil, !model.isSending(message) else { return false }
+        guard receipts, message.deliveredAt == nil, !model.isSending(message), !queued else { return false }
         return now.timeIntervalSince(model.resentAt[message.id] ?? message.at) > undeliveredAfter
     }
 }

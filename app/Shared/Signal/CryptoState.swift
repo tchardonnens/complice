@@ -39,6 +39,13 @@ struct CryptoState: Codable {
     var openedByPartner: [String: Date]?
     /// A receipt has arrived: the partner's app sends them, so mine wait for theirs.
     var partnerSendsReceipts: Bool?
+    /// My messages written with no way to send them (offline, partner not nearby), oldest first.
+    /// Not encrypted yet: they go through the ratchet when they leave, in order.
+    var outbox: [ChatMessage]?
+    /// Messages the partner announced are on their way (their outbox), not arrived yet.
+    var expecting: [String]?
+    /// When the last of those announced or arrived, so a catch-up that stalls doesn't block for ever.
+    var expectingSince: Date?
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
     static func generate() throws -> CryptoState {
@@ -80,6 +87,22 @@ struct CryptoState: Codable {
         messages = Array(all.suffix(2000))
     }
 
+    /// The conversation as shown: what's stored and what's waiting to go, in time order.
+    var shown: [ChatMessage] { ((messages ?? []) + (outbox ?? [])).sorted { $0.at < $1.at } }
+
+    /// The partner is about to send these: the conversation waits for them (see `catchingUp`).
+    mutating func expect(_ ids: [String], now: Date) {
+        let known = Set(received ?? [])
+        expecting = ids.filter { !known.contains($0) }
+        expectingSince = now
+    }
+
+    /// Announced messages still on their way, unless nothing came for 20 s (the link dropped).
+    func catchingUp(now: Date) -> Int {
+        guard let expecting, let since = expectingSince, now.timeIntervalSince(since) < 20 else { return 0 }
+        return expecting.count
+    }
+
     /// A message from the partner: kept and confirmed delivered. One already received (sent again
     /// because my receipt hadn't reached them) is only confirmed again, seen too if it was.
     mutating func receive(_ message: ChatMessage) {
@@ -90,6 +113,10 @@ struct CryptoState: Codable {
         }
         addMessage(message)
         received = Array(((received ?? []) + [message.id]).suffix(2000))
+        if expecting?.contains(message.id) == true {
+            expecting?.removeAll { $0 == message.id }
+            expectingSince = .now
+        }
         queue(.delivered, [message.id])
     }
 
