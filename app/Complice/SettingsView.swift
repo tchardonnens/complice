@@ -182,6 +182,14 @@ struct SettingsView: View {
                     Text("Complice notifies you when your partner sends a photo.")
                 }
 
+                Section {
+                    Toggle("New Photos as Background", isOn: Bindable(model).photoBackdrops)
+                } header: {
+                    Text("Play Mood")
+                } footer: {
+                    Text("While Play Mood is on, the newest photo either of you sends fills the conversation's background, and goes when Play Mood ends.")
+                }
+
                 Section("Server") {
                     TextField(defaultServer, text: $server)
                         .keyboardType(.URL)
