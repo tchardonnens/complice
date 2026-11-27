@@ -262,14 +262,16 @@ enum API {
         return try decoder.decode(Invite.self, from: try await call("invite", method: "POST")).code
     }
 
-    /// Both directions, oldest first.
-    static func thread() async throws -> [PhotoInfo] {
-        try decoder.decode([PhotoInfo].self, from: try await call("photos/thread"))
+    /// What a refresh needs, in one request: my inbox, the photo thread (both directions, oldest
+    /// first), Play Mood, and how many of my one-time prekeys the server has left.
+    struct Sync: Decodable {
+        let inbox: [Envelope]
+        let thread: [PhotoInfo]
+        let play: PlayState
+        let prekeys: Int
     }
 
-    static func play() async throws -> PlayState {
-        try decoder.decode(PlayState.self, from: try await call("play"))
-    }
+    static func sync() async throws -> Sync { try decoder.decode(Sync.self, from: try await call("sync")) }
 
     /// Invites the partner, or starts Play Mood if they already invited me.
     static func startPlay() async throws { _ = try await call("play/start", method: "POST") }

@@ -222,8 +222,9 @@ struct App {
     /// APNs provider token and when it was made; Apple rejects refreshing it more than every 20 min.
     apns_jwt: Mutex<Option<(String, Instant)>>,
     apns_topic: String,
-    /// Carries the couple code of every change; each /events socket forwards only its own couple's.
-    events: broadcast::Sender<String>,
+    /// (couple, who made it) for every change; each /events socket forwards only its own couple's,
+    /// and not its own phone's: that app already knows what it just did.
+    events: broadcast::Sender<(String, String)>,
     /// False with SIGNUPS=closed: only couple codes already in the store are served.
     signups_open: bool,
     metrics: Metrics,
@@ -303,6 +304,7 @@ async fn main() {
         .route("/play/start", post(start_play))
         .route("/play/stop", post(stop_play))
         .route("/photos/thread", get(photo_thread))
+        .route("/sync", get(sync))
         .route("/photos/{id}/save-request", post(request_save))
         .route("/photos/{id}/save-answer", post(answer_save))
         .route("/photos/{id}", get(download_photo))
@@ -402,7 +404,7 @@ async fn send_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     let play = matches!(store.play.get(code), Some(Play::On { .. }));
     store.photos.entry(code.into()).or_default().push(Photo { id: id.clone(), from: from.clone(), at: now(), play, e2e: true, ..Photo::default() });
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
     app.notify(code, partners, format!("📸 {from} sent you a photo"));
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
@@ -476,7 +478,7 @@ async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     if list[i].opened_at.is_none() {
         mark_opened(list, i, now());
         app.save(&store).await?;
-        app.changed(code);
+        app.changed(code, &member.name);
         let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
         app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me));
     }
@@ -498,7 +500,7 @@ async fn publish_keys(State(app): State<Arc<App>>, Extension(member): Extension<
     let mut store = app.store.lock().await;
     store.keys.entry(code.into()).or_default().insert(me, bundle);
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -548,7 +550,7 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body });
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     if e.message {
         app.notify(code, others(&store, code, &from), format!("💬 {from} sent you a message"));
     }
@@ -574,6 +576,19 @@ async fn ack_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Mem
 }
 
 /// Every photo of the couple, both directions, oldest first: the app shows them as a conversation.
+/// Everything a refresh needs, in one request: my inbox, the photo thread, Play Mood, and how many
+/// of my one-time prekeys are left (the phone tops them up below a threshold).
+async fn sync(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Json<Value> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let store = app.store.lock().await;
+    Json(json!({
+        "inbox": store.inbox.get(code).and_then(|i| i.get(me)).cloned().unwrap_or_default(),
+        "thread": store.photos.get(code).cloned().unwrap_or_default(),
+        "play": store.play.get(code).cloned().unwrap_or_default(),
+        "prekeys": store.keys.get(code).and_then(|k| k.get(me)).map_or(0, |b| b.prekeys.len()),
+    }))
+}
+
 async fn photo_thread(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Photo>>, Error> {
     let code = member.couple.as_str();
     Ok(Json(app.store.lock().await.photos.get(code).cloned().unwrap_or_default()))
@@ -598,7 +613,7 @@ async fn start_play(State(app): State<Arc<App>>, Extension(member): Extension<Me
         PlayChange::Unchanged => return Ok(Json(state)),
     };
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     app.notify(code, others(&store, code, &me), body);
     Ok(Json(state))
 }
@@ -620,7 +635,7 @@ async fn stop_play(State(app): State<Arc<App>>, Extension(member): Extension<Mem
     for id in gone {
         let _ = fs::remove_file(app.photo_path(&id));
     }
-    app.changed(code);
+    app.changed(code, &member.name);
     if let Some(body) = body {
         app.notify(code, others(&store, code, &me), body);
     }
@@ -643,7 +658,7 @@ async fn request_save(State(app): State<Arc<App>>, Extension(member): Extension<
     photo.save = Save::Requested;
     let sender = photo.from.clone();
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
     app.notify(code, sender_device.into_iter().collect(), format!("💾 {me} asks to save your photo"));
     Ok(StatusCode::NO_CONTENT)
@@ -660,7 +675,7 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
     }
     photo.save = if allow { Save::Approved } else { Save::Denied };
     app.save(&store).await?;
-    app.changed(code);
+    app.changed(code, &member.name);
     let body = if allow { format!("💾 {me} lets you save the photo") } else { format!("{me} would rather you didn't save the photo") };
     app.notify(code, others(&store, code, &me), body);
     Ok(StatusCode::NO_CONTENT)
@@ -669,22 +684,22 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
 /// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
 /// the app refreshes. Frames carry no content; the app fetches it through the normal endpoints.
 async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
-    let code = member.couple.clone();
+    let (code, me) = (member.couple.clone(), member.name.clone());
     let rx = app.events.subscribe();
     Ok(ws.on_upgrade(move |socket| async move {
         app.metrics.sockets.fetch_add(1, Ordering::Relaxed);
-        forward_changes(socket, rx, code).await;
+        forward_changes(socket, rx, code, me).await;
         app.metrics.sockets.fetch_sub(1, Ordering::Relaxed);
     }))
 }
 
-async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<String>, code: String) {
+async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String)>, code: String, me: String) {
     // Pings keep idle proxies (Cloudflare cuts WebSockets silent for 100 s) from dropping the connection and reveal dead clients.
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     loop {
         tokio::select! {
             event = rx.recv() => match event {
-                Ok(changed) if changed != code => {}
+                Ok((couple, by)) if couple != code || by == me => {}
                 // Lagged: some events were dropped, but one "changed" covers them all.
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     if socket.send(Message::Text("changed".into())).await.is_err() { break }
@@ -703,8 +718,8 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<Stri
 }
 
 impl App {
-    fn changed(&self, code: &str) {
-        let _ = self.events.send(code.to_string()); // Err only means no app is open right now
+    fn changed(&self, code: &str, by: &str) {
+        let _ = self.events.send((code.to_string(), by.to_string())); // Err only means no app is open right now
     }
 
     /// Pushes in the background so the request answers right away; a failed push only gets logged.
@@ -888,7 +903,7 @@ async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Js
     let mut store = app.store.lock().await;
     let couple = pair(&mut store, &hex(&Sha256::digest(code)), p.name.trim(), &p.key, app.signups_open, now())?;
     app.save(&store).await?;
-    app.changed(&couple);
+    app.changed(&couple, p.name.trim());
     Ok(StatusCode::NO_CONTENT)
 }
 

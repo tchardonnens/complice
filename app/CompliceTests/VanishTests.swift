@@ -3,7 +3,7 @@ import XCTest
 final class VanishTests: XCTestCase {
     func testSeenMessagesVanishAfter30SecondsUnlessPlayMoodKeepsThem() throws {
         let t0 = Date(timeIntervalSince1970: 1_000_000)
-        var state = try CryptoState.generate()
+        var state = Conversation()
         state.addMessage(ChatMessage(id: "plain", from: "Tom", text: "hi", at: t0))
         state.addMessage(ChatMessage(id: "play", from: "Tom", text: "psst", at: t0, play: true))
         state.addMessage(ChatMessage(id: "unseen", from: "Tom", text: "later", at: t0))
@@ -33,5 +33,21 @@ final class VanishTests: XCTestCase {
         XCTAssertTrue(hasVanished(seenAt: opened, play: false, playOn: false, now: opened + 30))
         XCTAssertFalse(hasVanished(seenAt: opened, play: true, playOn: true, now: opened + 999))
         XCTAssertTrue(hasVanished(seenAt: opened, play: true, playOn: false, now: opened + 31))
+    }
+
+    func testAnOlderStateFileHandsItsConversationOver() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        SecureChannel.stateURL = dir.appending(path: "old.json")
+        // The shape builds up to 0.0.45 saved: the conversation inside the encryption state.
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(CryptoState.generate())) as? [String: Any])
+        old["messages"] = [["id": "kept", "from": "Bella", "text": "still here", "at": 0, "play": false]]
+        old["partnerSendsReceipts"] = true
+        try JSONSerialization.data(withJSONObject: old).write(to: SecureChannel.stateURL)
+
+        try SecureChannel.setVerified(true) // rewrites the encryption state, which drops those fields
+        XCTAssertEqual(try SecureChannel.status().messages.map(\.id), ["kept"])
+        XCTAssertTrue(try SecureChannel.status().partnerSendsReceipts)
+        XCTAssertFalse(try String(contentsOf: SecureChannel.stateURL, encoding: .utf8).contains("still here"))
     }
 }

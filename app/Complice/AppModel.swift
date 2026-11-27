@@ -72,6 +72,20 @@ final class AppModel {
     /// The photo behind the conversation right now, if any.
     var shownBackdrop: Backdrop? { playOn && photoBackdrops ? backdrop : nil }
 
+    @ObservationIgnored private var registeredForPush = false
+
+    /// Play Mood photos I've opened, decoded, so a tile scrolling back into view doesn't download
+    /// and decrypt the photo again. In memory only, and emptied when Play Mood ends.
+    @ObservationIgnored private var previews: [String: UIImage] = [:]
+
+    /// The preview of a Play Mood photo I've already opened (fetching it doesn't open anything).
+    func preview(_ photo: PhotoInfo) async -> UIImage? {
+        if let cached = previews[photo.id] { return cached }
+        guard let data = try? await SecureChannel.openPhoto(photo), let image = await decoded(data) else { return nil }
+        previews[photo.id] = image
+        return image
+    }
+
     /// Retries as soon as the phone is back online, so the banner goes without waiting for the
     /// live connection's backoff.
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -138,13 +152,14 @@ final class AppModel {
         await sendUnsentOpens()
         let started = Date.now
         do {
-            try await SecureChannel.publishKeys()
-            try await SecureChannel.receive { [weak self] reading in
+            try await SecureChannel.pairIfNeeded() // every other request is signed by the paired key
+            let sync = try await API.sync()
+            try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
+            try await SecureChannel.receive(sync.inbox) { [weak self] reading in
                 withAnimation(Self.motion) { self?.readingInbox = reading }
             }
-            async let photos = API.thread()
-            async let playState = API.play()
-            let (serverThread, newPlay) = try await (photos, playState)
+            let (serverThread, newPlay) = (sync.thread, sync.play)
+            if newPlay.state != "on" { previews = [:] }
             let newSecurity = try SecureChannel.status()
             var newThread = serverThread.map { photo in
                 // My photo shows opened only once their phone confirms it, not on the server's word.
@@ -179,8 +194,11 @@ final class AppModel {
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
             canAskForNotifications = status == .notDetermined
             notificationsDenied = status == .denied
-            // The server ignores a token it already has, so registering on every refresh is cheap.
-            if status == .authorized || status == .provisional { UIApplication.shared.registerForRemoteNotifications() }
+            // Once per launch: the token rarely changes, and iOS hands it over again when it does.
+            if !registeredForPush, status == .authorized || status == .provisional {
+                registeredForPush = true
+                UIApplication.shared.registerForRemoteNotifications()
+            }
         } catch is CancellationError {
             // The app went inactive mid-refresh (an alert, Control Center); the next activation refreshes.
         } catch let error as URLError where error.code == .cancelled {
@@ -484,7 +502,11 @@ final class AppModel {
     }
 
     /// Runs every second while the conversation is on screen: stamps what was seen, drops what vanished.
+    /// Most seconds there's neither, and it touches nothing.
     func tickMessages() {
+        let now = Date.now
+        let due = messages.contains { hasVanished(seenAt: $0.seenAt, play: $0.play, playOn: playOn, now: now) }
+        guard !newlySeen.isEmpty || due || security?.catchingUp ?? 0 > 0 else { return }
         let seen = newlySeen
         newlySeen = []
         guard let kept = try? SecureChannel.updateMessages(seen: seen, playOn: playOn) else { return }
@@ -567,7 +589,14 @@ final class AppModel {
         else { return }
         fetchingBackdrop = newest.id
         defer { fetchingBackdrop = nil }
-        guard let data = try? await openedData(newest), let image = await decoded(data) else { return }
+        let image: UIImage
+        if let cached = previews[newest.id] {
+            image = cached
+        } else {
+            guard let data = try? await openedData(newest), let fetched = await decoded(data) else { return }
+            image = fetched
+            previews[newest.id] = fetched
+        }
         // Play Mood may have ended, or I sent something newer, while it downloaded.
         guard playOn, photoBackdrops, newest.at > backdrop?.at ?? .distantPast else { return }
         withAnimation(Self.motion) {

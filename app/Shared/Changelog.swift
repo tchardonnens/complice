@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.46", date: "2026-11-27", notes: ["Uses less battery: the conversation is saved only when something changed, in a file of its own, and the chat does nothing while nothing changes.", "Play Mood photos you've opened aren't downloaded again each time you scroll back to them.", "One request to the server per refresh instead of five, and a phone isn't refreshed by its own changes."]),
     Release(version: "0.0.45", date: "2026-11-27", notes: ["Messages written with no internet wait on your phone and go by themselves, straight to your partner's phone once it's connected nearby, or through the server when the internet is back.", "While messages that waited are still arriving, the conversation says it's catching up, and the message field waits for them."]),
     Release(version: "0.0.44", date: "2026-11-27", notes: ["Instructions for coding agents: every change adds an entry here."]),
     Release(version: "0.0.43", date: "2026-11-27", notes: ["Version numbers, and this list in Settings › What's New."]),

@@ -29,8 +29,9 @@ enum ChannelError: LocalizedError {
 }
 
 /// End-to-end encryption with the partner, over libsignal (Signal Protocol: PQXDH + Double Ratchet).
-/// Every step that reads or advances the ratchet holds an exclusive file lock and reloads the state
-/// first, because the app, the share extension and the widget are separate processes.
+/// The keys and the conversation are two files (`crypto`, `conversation`) the app, the share
+/// extension and the widget all use, under file locks since those are separate processes. When a
+/// step needs both, it takes `crypto` first, then `conversation`.
 enum SecureChannel {
     /// Where this phone's state lives; tests point it elsewhere to play two people.
     nonisolated(unsafe) static var stateURL: URL = {
@@ -49,20 +50,28 @@ enum SecureChannel {
 
     // MARK: State, under the lock
 
-    /// Runs `body` on the freshly loaded state with the lock held, then saves what it changed.
+    static let crypto = StateFile<CryptoState>(url: { stateURL }, initial: CryptoState.generate)
+
+    /// Starts from the conversation an older build kept inside the encryption state file, if any.
+    static let conversation = StateFile<Conversation>(url: { conversationURL }) {
+        (try? Data(contentsOf: stateURL)).flatMap { try? JSONDecoder().decode(Conversation.self, from: $0) } ?? Conversation()
+    }
+
+    static var conversationURL: URL {
+        stateURL.deletingLastPathComponent().appending(path: stateURL.deletingPathExtension().lastPathComponent + "-conversation.json")
+    }
+
+    /// Changes the encryption state through libsignal's store protocols; saved only if it changed.
     @discardableResult
     static func withState<T>(_ body: (StateStore) throws -> T) throws -> T {
-        let fd = open(stateURL.path + ".lock", O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-        flock(fd, LOCK_EX)
-        defer { flock(fd, LOCK_UN); close(fd) }
-
-        let state = try (try? Data(contentsOf: stateURL)).map { try JSONDecoder().decode(CryptoState.self, from: $0) } ?? CryptoState.generate()
-        let store = StateStore(state)
-        let result = try body(store)
-        // Readable after the first unlock since boot, so the widget can refresh on a locked phone.
-        try JSONEncoder().encode(store.state).write(to: stateURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        return result
+        // The conversation first: until it has its own file, it's read from the state file this rewrites.
+        try conversation.read { _ in }
+        return try crypto.change { state in
+            let store = StateStore(state)
+            let result = try body(store)
+            state = store.state
+            return result
+        }
     }
 
     // MARK: This phone with the server
@@ -84,9 +93,10 @@ enum SecureChannel {
     }
 
     /// Joins the couple with the code from setup (or a partner's invite), once per device key.
+    /// Asks the server nothing once paired.
     static func pairIfNeeded() async throws {
         let key = try deviceKey()
-        guard try !withState({ $0.state.device?.paired == true }) else { return }
+        guard try !crypto.read({ $0.device?.paired == true }) else { return }
         try await API.pair(publicKey: key.publicKey.rawRepresentation)
         try withState { $0.state.device?.paired = true }
     }
@@ -94,14 +104,17 @@ enum SecureChannel {
     /// Forgets this phone's keys and conversation, as a reinstall would.
     static func reset() throws {
         cachedDeviceKey = nil
+        try? FileManager.default.removeItem(at: conversationURL)
         try? FileManager.default.removeItem(at: stateURL)
+        crypto.forget()
+        conversation.forget()
     }
 
     // MARK: Keys
 
     /// Pairs if needed, publishes this phone's public keys once, and tops up one-time prekeys
-    /// when they run low.
-    static func publishKeys() async throws {
+    /// when they run low: `prekeysLeft` from /sync, or asked for when not given.
+    static func publishKeys(prekeysLeft: Int? = nil) async throws {
         try await pairIfNeeded()
         let bundle: KeyBundle? = try withState { store in
             guard !store.state.published else { return nil }
@@ -121,7 +134,9 @@ enum SecureChannel {
             try withState { $0.state.published = true }
             return
         }
-        if try await API.keyCount() < refillBelow {
+        let left: Int
+        if let prekeysLeft { left = prekeysLeft } else { left = try await API.keyCount() }
+        if left < refillBelow {
             let more = try withState { try $0.state.makePreKeys(50) }
             try await API.addPreKeys(more)
         }
@@ -131,7 +146,7 @@ enum SecureChannel {
 
     static func send(_ payload: Payload) async throws {
         let plaintext = try JSONEncoder().encode(payload)
-        if try withState({ $0.state.session == nil }) {
+        if try crypto.read({ $0.session == nil }) {
             try await startSession()
         }
         let (kind, body): (UInt8, Data) = try withState { store in
@@ -190,8 +205,9 @@ enum SecureChannel {
     /// Decrypts everything waiting in the inbox, applies it, and acknowledges it. Returns whether
     /// anything new arrived. Messages from a changed identity stay queued until it's accepted.
     @discardableResult
-    static func receive(arriving: (@MainActor (Bool) -> Void)? = nil) async throws -> Bool {
-        let envelopes = try await API.inbox()
+    static func receive(_ fetched: [Envelope]? = nil, arriving: (@MainActor (Bool) -> Void)? = nil) async throws -> Bool {
+        let envelopes: [Envelope]
+        if let fetched { envelopes = fetched } else { envelopes = try await API.inbox() }
         guard !envelopes.isEmpty else { return false }
         await arriving?(true)
         defer { Task { await arriving?(false) } }
@@ -204,7 +220,7 @@ enum SecureChannel {
     /// An envelope that came straight from the partner's phone; it's from whoever this phone knows
     /// as the partner. Returns whether anything new arrived.
     static func receiveDirect(_ envelope: Envelope) async throws -> Bool {
-        guard let partner = try withState({ $0.state.partnerName }) else { return false }
+        guard let partner = try crypto.read({ $0.partnerName }) else { return false }
         let (_, changed) = try process([Envelope(id: envelope.id, from: partner, at: envelope.at, kind: envelope.kind, body: envelope.body)])
         try? await sendReceipts()
         return changed
@@ -212,14 +228,14 @@ enum SecureChannel {
 
     private static func process(_ envelopes: [Envelope]) throws -> (done: [String], changed: Bool) {
         try withState { store in
-            var done: [String] = [], changed = false
+            var done: [String] = [], changed = false, forConversation: [Payload] = []
             for envelope in envelopes {
                 if store.state.processed.contains(envelope.id) { done.append(envelope.id); continue }
                 if store.state.partnerName == nil { store.state.partnerName = envelope.from }
                 do {
                     let plaintext = try decrypt(envelope, store)
                     if let payload = try? JSONDecoder().decode(Payload.self, from: plaintext) {
-                        apply(payload, to: &store.state)
+                        if !apply(payload, to: &store.state) { forConversation.append(payload) }
                         changed = true
                     }
                 } catch SignalError.untrustedIdentity {
@@ -229,6 +245,11 @@ enum SecureChannel {
                 }
                 store.state.markProcessed(envelope.id)
                 done.append(envelope.id)
+            }
+            // Saved before the ratchet step is (this runs inside it): if the app stops in between, the
+            // message decrypts again and `received` keeps it from showing twice.
+            if !forConversation.isEmpty {
+                try conversation.change { c in forConversation.forEach { apply($0, to: &c) } }
             }
             return (done, changed || store.state.pendingIdentity != nil)
         }
@@ -250,29 +271,38 @@ enum SecureChannel {
         return try signalDecrypt(message: SignalMessage(bytes: body), from: partner, to: me, sessionStore: store, identityStore: store, context: context)
     }
 
-    private static func apply(_ payload: Payload, to state: inout CryptoState) {
+    /// Applies what belongs to the encryption state; false for what belongs to the conversation.
+    private static func apply(_ payload: Payload, to state: inout CryptoState) -> Bool {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
-        case .message(let message): state.receive(message)
-        case .receipt(let kind, let ids): state.apply(kind, ids, now: .now)
-        case .catchUp(let ids): state.expect(ids, now: .now)
+        case .message, .receipt, .catchUp: return false
+        }
+        return true
+    }
+
+    private static func apply(_ payload: Payload, to conversation: inout Conversation) {
+        switch payload {
+        case .message(let message): conversation.receive(message)
+        case .receipt(let kind, let ids): conversation.apply(kind, ids, now: .now)
+        case .catchUp(let ids): conversation.expect(ids, now: .now)
+        case .mood, .photoKey: break
         }
     }
 
     /// Sends the queued receipts, delivered before seen; they leave the queue once the server has them.
     static func sendReceipts() async throws {
-        let pending = try withState { $0.state.unsentReceipts ?? [] }
+        let pending = try conversation.read { $0.unsentReceipts ?? [] }
         for kind in ReceiptKind.allCases {
             let ids = pending.filter { $0.kind == kind }.map(\.id)
             if !ids.isEmpty { try await send(.receipt(kind: kind, ids: ids)) }
         }
-        try withState { $0.state.unsentReceipts?.removeAll { pending.contains($0) } }
+        try conversation.change { $0.unsentReceipts?.removeAll { pending.contains($0) } }
     }
 
     /// Tells the partner's phone I opened their photo.
     static func photoOpened(_ id: String) async throws {
-        try withState { $0.state.queue(.opened, [id]) }
+        try conversation.change { $0.queue(.opened, [id]) }
         try await sendReceipts()
     }
 
@@ -294,20 +324,21 @@ enum SecureChannel {
     }
 
     static func status() throws -> Status {
-        try withState {
-            Status(partner: $0.state.partnerName, verified: $0.state.verified, identityChanged: $0.state.pendingIdentity != nil,
-                   partnerMood: $0.state.partnerMood, messages: $0.state.shown,
-                   photosOpened: $0.state.openedByPartner ?? [:], partnerSendsReceipts: $0.state.partnerSendsReceipts == true,
-                   queued: Set(($0.state.outbox ?? []).map(\.id)), catchingUp: $0.state.catchingUp(now: .now))
+        let c = try conversation.read { $0 }
+        return try crypto.read {
+            Status(partner: $0.partnerName, verified: $0.verified, identityChanged: $0.pendingIdentity != nil,
+                   partnerMood: $0.partnerMood, messages: c.shown,
+                   photosOpened: c.openedByPartner ?? [:], partnerSendsReceipts: c.partnerSendsReceipts == true,
+                   queued: Set((c.outbox ?? []).map(\.id)), catchingUp: c.catchingUp(now: .now))
         }
     }
 
     /// The 60-digit safety number both phones show; equal digits mean no one is in the middle.
     /// Shows the pending identity's number while a change awaits review.
     static func safetyNumber() throws -> String? {
-        try withState { store in
-            guard let name = store.state.partnerName, let theirs = store.state.pendingIdentity ?? store.state.partnerIdentity else { return nil }
-            let mine = try IdentityKeyPair(bytes: store.state.identity).identityKey.publicKey
+        try crypto.read { state in
+            guard let name = state.partnerName, let theirs = state.pendingIdentity ?? state.partnerIdentity else { return nil }
+            let mine = try IdentityKeyPair(bytes: state.identity).identityKey.publicKey
             let fingerprint = try NumericFingerprintGenerator(iterations: 5200).create(
                 version: 2, localIdentifier: Data(myName.utf8), localKey: mine,
                 remoteIdentifier: Data(name.utf8), remoteKey: try IdentityKey(bytes: theirs).publicKey)
@@ -319,9 +350,9 @@ enum SecureChannel {
     /// which only they hold together with the server, and the day, so a passer-by can't follow it
     /// from one day to the next. Nil before the partner's keys are known.
     static func nearbyToken(now: Date = .now) throws -> String? {
-        try withState { store in
-            guard let partner = store.state.partnerIdentity else { return nil }
-            let mine = try IdentityKeyPair(bytes: store.state.identity).identityKey.serialize()
+        try crypto.read { state in
+            guard let partner = state.partnerIdentity else { return nil }
+            let mine = try IdentityKeyPair(bytes: state.identity).identityKey.serialize()
             let keys = [mine, partner].sorted { $0.lexicographicallyPrecedes($1) }
             let day = Int(now.timeIntervalSince1970 / 86400)
             let digest = SHA256.hash(data: keys[0] + keys[1] + Data("complice-nearby-\(day)".utf8))
@@ -348,19 +379,19 @@ enum SecureChannel {
     /// My copy starts vanishing when the partner's receipt says they saw it.
     static func sendMessage(_ message: ChatMessage) async throws {
         try await send(.message(message))
-        try withState { store in
+        try conversation.change { c in
             var mine = message
             // shortcut: a partner on a build without receipts never confirms, so my copy vanishes from sending,
             // as before. Remove once both phones send receipts.
-            if store.state.partnerSendsReceipts != true { mine.seenAt = .now }
-            store.state.outbox?.removeAll { $0.id == message.id } // one write, so it's never shown twice
-            store.state.addMessage(mine)
+            if c.partnerSendsReceipts != true { mine.seenAt = .now }
+            c.outbox?.removeAll { $0.id == message.id } // one write, so it's never shown twice
+            c.addMessage(mine)
         }
     }
 
     /// Keeps a message that can't go now; `flushOutbox` sends it when there's a way.
     static func enqueue(_ message: ChatMessage) throws {
-        try withState { $0.state.outbox = ($0.state.outbox ?? []) + [message] }
+        try conversation.change { $0.outbox = ($0.outbox ?? []) + [message] }
     }
 
     nonisolated(unsafe) private static var flushing = false
@@ -372,7 +403,7 @@ enum SecureChannel {
         guard !flushing else { return }
         flushing = true
         defer { flushing = false }
-        let waiting = try withState { $0.state.outbox ?? [] }
+        let waiting = try conversation.read { $0.outbox ?? [] }
         guard !waiting.isEmpty else { return }
         try await send(.catchUp(ids: waiting.map(\.id)))
         for message in waiting {
@@ -387,15 +418,15 @@ enum SecureChannel {
 
     /// Marks `seen` as shown on screen and deletes vanished messages; returns what's left.
     static func updateMessages(seen: Set<String>, playOn: Bool) throws -> [ChatMessage] {
-        try withState { store in
-            store.state.updateMessages(seen: seen, playOn: playOn, now: .now)
-            return store.state.shown
+        try conversation.change { c in
+            c.updateMessages(seen: seen, playOn: playOn, now: .now)
+            return c.shown
         }
     }
 
     // MARK: Photos
 
-    static func photoKey(_ id: String) throws -> Data? { try withState { $0.state.photoKeys[id] } }
+    static func photoKey(_ id: String) throws -> Data? { try crypto.read { $0.photoKeys[id] } }
 
     /// Encrypts the photo with its own key, sends the key through Signal, then uploads the sealed
     /// bytes under the same id, so the photo never reaches the partner without its key.

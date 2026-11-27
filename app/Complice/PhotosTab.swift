@@ -597,7 +597,7 @@ private struct PhotoTile: View {
         .animation(AppModel.motion, value: model.playOn)
         .task(id: previewable) {
             guard previewable else { preview = nil; return }
-            if let data = try? await SecureChannel.openPhoto(photo) { preview = await model.decoded(data) }
+            preview = await model.preview(photo)
         }
     }
 
