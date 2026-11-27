@@ -67,6 +67,59 @@ final class EndToEndTests: XCTestCase {
         XCTAssertNotNil(try SecureChannel.status().photosOpened[p1])
     }
 
+    func testWhatHasntArrivedCanBeTakenBack() async throws {
+        be("Tom"); try await SecureChannel.publishKeys()
+        be("Bella"); try await SecureChannel.publishKeys()
+        let bellaHas = { (id: String) in try SecureChannel.status().messages.contains { $0.id == id } }
+
+        // Tom's very first message, the one that starts the session, taken back before Bella's phone fetched it.
+        be("Tom")
+        let first = ChatMessage(id: UUID().uuidString, from: "Tom", text: "oops", at: .now)
+        try await SecureChannel.sendMessage(first)
+        try await SecureChannel.unsend(first)
+        XCTAssertFalse(try SecureChannel.status().messages.contains { $0.id == first.id }, "gone from Tom's phone")
+        let second = ChatMessage(id: UUID().uuidString, from: "Tom", text: "hi", at: .now)
+        try await SecureChannel.sendMessage(second)
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertFalse(try bellaHas(first.id), "never reached Bella")
+        XCTAssertTrue(try bellaHas(second.id), "the next message still decrypts")
+
+        // Once her phone has it, it can't be taken back.
+        be("Tom")
+        do {
+            try await SecureChannel.unsend(second)
+            XCTFail("a delivered message was taken back")
+        } catch let error as API.Failure {
+            XCTAssertEqual(error.status, 404)
+        }
+
+        // Written offline: it only leaves the outbox.
+        let queued = ChatMessage(id: UUID().uuidString, from: "Tom", text: "later", at: .now)
+        try SecureChannel.enqueue(queued)
+        try await SecureChannel.unsend(queued)
+        try await SecureChannel.flushOutbox()
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertFalse(try bellaHas(queued.id))
+
+        // A photo, until it's opened: gone from the thread, for Bella too.
+        be("Tom")
+        let photo = try await SecureChannel.sendPhoto(Data("photo".utf8))
+        try await API.unsendPhoto(photo)
+        be("Bella")
+        let thread = try await API.sync().thread
+        XCTAssertFalse(thread.contains { $0.id == photo })
+        be("Tom")
+        let opened = try await SecureChannel.sendPhoto(Data("photo".utf8))
+        be("Bella"); try await SecureChannel.receive(); _ = try await API.openPhoto(opened)
+        be("Tom")
+        do {
+            try await API.unsendPhoto(opened)
+            XCTFail("an opened photo was deleted")
+        } catch let error as API.Failure {
+            XCTAssertEqual(error.status, 404)
+        }
+    }
+
     func testNearbyPhonesTalkWithoutTheServer() async throws {
         be("Tom"); try await SecureChannel.publishKeys()
         be("Bella"); try await SecureChannel.publishKeys()

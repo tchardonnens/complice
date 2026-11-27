@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.51", date: "2026-11-27", notes: ["Changed your mind? Touch and hold a message that hasn't reached your partner's phone, or a photo they haven't opened, and choose Delete. It's gone for both of you.", "Server: a message or an unopened photo can be taken back by the person who sent it."]),
     Release(version: "0.0.50", date: "2026-11-27", notes: ["A photo you sent shows as opened once your partner opened it, even if their phone's confirmation never arrived."]),
     Release(version: "0.0.49", date: "2026-11-27", notes: ["Sending a message keeps the keyboard open, instead of closing it and opening it again."]),
     Release(version: "0.0.48", date: "2026-11-27", notes: ["Mood: the emoji circle opens the emoji keyboard straight away, and picking one moves on to the note.", "Mood: a clear Share button that says which emoji it shares; Return on the note shares too.", "The keyboard closes again: drag the conversation down or tap it, and in Mood scroll or tap Done."]),

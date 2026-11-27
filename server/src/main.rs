@@ -142,6 +142,9 @@ struct NewEnvelope {
     /// A chat message: the partner gets a content-free push saying one arrived.
     #[serde(default)]
     message: bool,
+    /// The sender's own id, so it can take the envelope back while it waits (DELETE /inbox/{id}).
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +303,7 @@ async fn main() {
         .route("/keys/count", get(key_count))
         .route("/inbox", get(read_inbox).post(send_envelope))
         .route("/inbox/ack", post(ack_inbox))
+        .route("/inbox/{id}", axum::routing::delete(unsend_envelope))
         .route("/play", get(get_play))
         .route("/play/start", post(start_play))
         .route("/play/stop", post(stop_play))
@@ -307,7 +311,7 @@ async fn main() {
         .route("/sync", get(sync))
         .route("/photos/{id}/save-request", post(request_save))
         .route("/photos/{id}/save-answer", post(answer_save))
-        .route("/photos/{id}", get(download_photo))
+        .route("/photos/{id}", get(download_photo).delete(unsend_photo))
         .route("/photos/{id}/open", post(open_photo))
         .route("/pair", post(pair_phone))
         .route("/invite", post(invite))
@@ -393,7 +397,7 @@ async fn send_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     let mut store = app.store.lock().await;
     let id = match chosen {
         // It becomes a file name: only letters, digits and dashes.
-        Some(id) if (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => id,
+        Some(id) if valid_id(&id) => id,
         Some(_) => return Err((StatusCode::BAD_REQUEST, "photo id must be 8-64 letters, digits or -")),
         None => format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()),
     };
@@ -547,7 +551,8 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
     if queue.len() >= MAX_QUEUE {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "your partner's inbox is full"));
     }
-    let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    // An id that isn't valid only means the envelope can't be taken back: it's still delivered.
+    let id = e.id.filter(|id| valid_id(id)).unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body });
     app.save(&store).await?;
     app.changed(code, &member.name);
@@ -555,6 +560,48 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
         app.notify(code, others(&store, code, &from), format!("💬 {from} sent you a message"));
     }
     Ok(StatusCode::CREATED)
+}
+
+/// Takes back my envelope while it still waits in my partner's inbox. 404 once their phone has it.
+async fn unsend_envelope(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let mut store = app.store.lock().await;
+    let to = partner_name(&store, code, me).ok_or((StatusCode::NOT_FOUND, "no partner"))?;
+    let queue = store.inbox.get_mut(code).and_then(|i| i.get_mut(&to)).ok_or((StatusCode::NOT_FOUND, "already delivered"))?;
+    if !take_back(queue, &id, me) {
+        return Err((StatusCode::NOT_FOUND, "already delivered"));
+    }
+    app.save(&store).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes my photo while it's unopened: its record and its bytes. 404 once it was opened.
+async fn unsend_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let mut store = app.store.lock().await;
+    let list = store.photos.get_mut(code).ok_or((StatusCode::NOT_FOUND, "already opened"))?;
+    let before = list.len();
+    list.retain(|p| !(p.id == id && p.from == me && p.opened_at.is_none()));
+    if list.len() == before {
+        return Err((StatusCode::NOT_FOUND, "already opened"));
+    }
+    // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
+    let _ = fs::remove_file(app.photo_path(&id));
+    app.save(&store).await?;
+    app.changed(code, me);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes every copy of envelope `id` that `me` sent (a resend reuses the id); whether any was there.
+fn take_back(queue: &mut Vec<Envelope>, id: &str, me: &str) -> bool {
+    let before = queue.len();
+    queue.retain(|e| !(e.id == id && e.from == me));
+    queue.len() < before
+}
+
+/// A client-chosen id becomes a file name or a URL path segment: only letters, digits and dashes.
+fn valid_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Ciphertexts waiting for me, oldest first. They stay until I acknowledge them.
@@ -1098,6 +1145,16 @@ impl Apns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_my_waiting_envelope_is_taken_back() {
+        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into() };
+        let mut queue = vec![e("m1", "Tom"), e("m1", "Tom"), e("m2", "Tom"), e("m1", "Bella")];
+        assert!(take_back(&mut queue, "m1", "Tom"));
+        assert_eq!(queue.iter().map(|e| (e.id.as_str(), e.from.as_str())).collect::<Vec<_>>(), [("m2", "Tom"), ("m1", "Bella")]);
+        assert!(!take_back(&mut queue, "m1", "Tom")); // delivered: nothing to take back
+        assert!(!valid_id("../x") && !valid_id("short") && valid_id("1F20F295-E950-440C-A1A8-49E625A9C031"));
+    }
 
     #[test]
     fn metrics_count_without_naming_anyone() {

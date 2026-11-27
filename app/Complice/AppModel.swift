@@ -484,6 +484,35 @@ final class AppModel {
 
     func isSending(_ message: ChatMessage) -> Bool { sendingIDs.contains(message.id) }
 
+    /// Whether my message can still be taken back: it hasn't reached their phone, as far as I know.
+    func canUnsend(_ message: ChatMessage) -> Bool {
+        message.from == me && message.deliveredAt == nil && !isSending(message)
+    }
+
+    /// Takes my message back before it reaches their phone; gone at once, back if that's too late.
+    func unsend(_ message: ChatMessage) async {
+        withAnimation(Self.motion) { messages.removeAll { $0.id == message.id } }
+        do {
+            try await SecureChannel.unsend(message)
+        } catch {
+            showLocal()
+            fail("Your message wasn't deleted", why: Self.isGone(error) ? "It already reached \(partnerName)'s phone." : describe(error))
+        }
+    }
+
+    /// Deletes my photo before it's opened; gone at once, back if it was opened meanwhile.
+    func unsend(_ photo: PhotoInfo) async {
+        withAnimation(Self.motion) { thread.removeAll { $0.id == photo.id } }
+        do {
+            try await API.unsendPhoto(photo.id)
+        } catch {
+            fail("Your photo wasn't deleted", why: Self.isGone(error) ? "\(partnerName) already opened it." : describe(error))
+        }
+        await refresh()
+    }
+
+    private static func isGone(_ error: Error) -> Bool { (error as? API.Failure)?.status == 404 }
+
     /// When I last sent an unconfirmed message again, so it doesn't offer Resend again at once.
     var resentAt: [String: Date] = [:]
 

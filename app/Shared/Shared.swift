@@ -173,14 +173,21 @@ enum API {
         return try decoder.decode(Count.self, from: try await call("keys/count")).prekeys
     }
 
-    static func sendEnvelope(kind: UInt8, body: String, message: Bool) async throws {
-        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool }
+    /// `id`: a message's own id, so it can be taken back while it waits (`unsendEnvelope`).
+    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String? }
         var req = try request(url("inbox"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message))
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id))
         _ = try await fetch(req)
     }
+
+    /// Takes my message back from the partner's inbox; fails (404) once their phone has it.
+    static func unsendEnvelope(_ id: String) async throws { _ = try await call("inbox/\(id)", method: "DELETE") }
+
+    /// Deletes my photo while it's unopened; fails (404) once it was opened.
+    static func unsendPhoto(_ id: String) async throws { _ = try await call("photos/\(id)", method: "DELETE") }
 
     static func inbox() async throws -> [Envelope] { try decoder.decode([Envelope].self, from: try await call("inbox")) }
 

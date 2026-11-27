@@ -340,6 +340,7 @@ private extension View {
 /// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
 /// In Play Mood, mine take its color and theirs a tint of it, or frosted glass over a photo.
 private struct MessageBubble: View {
+    @Environment(AppModel.self) private var model
     let message: ChatMessage
     let mine: Bool
     /// My newest message says how far it got; an older one only if it may not have arrived.
@@ -364,6 +365,9 @@ private struct MessageBubble: View {
             .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
             .contextMenu {
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                if model.canUnsend(message) {
+                    Button(role: .destructive) { Task { await model.unsend(message) } } label: { Label("Delete", image: "ph.trash") }
+                }
                 Text(message.at, format: .dateTime.hour().minute())
             }
             .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
@@ -577,6 +581,8 @@ private struct PhotoTile: View {
 
     private var isPlay: Bool { photo.play == true }
     private var canOpen: Bool { !mine && (photo.openedAt == nil || (isPlay && model.playOn)) }
+    /// My photo, until it's opened: a long press deletes it.
+    private var canUnsend: Bool { mine && photo.openedAt == nil }
     /// Only replayable photos: fetching an unopened one would open it, and my own keys are gone.
     private var previewable: Bool { !mine && isPlay && model.playOn && photo.openedAt != nil }
 
@@ -584,9 +590,15 @@ private struct PhotoTile: View {
         HStack {
             if mine { Spacer(minLength: 0) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 6) {
-                Button { Task { await open(previewable ? preview : nil) } } label: { square }
+                // Hit-testable for my unopened photo too, so it takes the long press; a tap on it does nothing.
+                Button { if canOpen { Task { await open(previewable ? preview : nil) } } } label: { square }
                     .buttonStyle(.plain)
-                    .allowsHitTesting(canOpen) // not .disabled: that would dim the tile to grey
+                    .allowsHitTesting(canOpen || canUnsend) // not .disabled: that would dim the tile to grey
+                    .contextMenu {
+                        if canUnsend {
+                            Button(role: .destructive) { Task { await model.unsend(photo) } } label: { Label("Delete", image: "ph.trash") }
+                        }
+                    }
                     .accessibilityLabel(accessibilityText)
                     .accessibilityHint(canOpen ? (isPlay ? "Opens the photo" : "Opens the photo. It can be viewed only once.") : "")
                 if isPlay && model.playOn { saveRow }

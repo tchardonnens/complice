@@ -156,9 +156,9 @@ enum SecureChannel {
             return (message.messageType.rawValue, message.serialize())
         }
         if let direct, await direct(kind, body.base64EncodedString()) { return }
-        var isMessage = false
-        if case .message = payload { isMessage = true }
-        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: isMessage)
+        var messageID: String?
+        if case .message(let message) = payload { messageID = message.id }
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: messageID != nil, id: messageID)
     }
 
     /// Fetches the partner's bundle (using up one of their one-time prekeys) and runs PQXDH.
@@ -413,6 +413,18 @@ enum SecureChannel {
         for message in waiting {
             try await sendMessage(message)
         }
+    }
+
+    /// Takes back my message before it reaches the partner's phone: from the outbox if it's still
+    /// here, else from the server's inbox. Throws `API.Failure` 404 once their phone has it.
+    static func unsend(_ message: ChatMessage) async throws {
+        let waiting = try conversation.change { c in
+            guard c.outbox?.contains(where: { $0.id == message.id }) == true else { return false }
+            c.outbox?.removeAll { $0.id == message.id }
+            return true
+        }
+        if !waiting { try await API.unsendEnvelope(message.id) }
+        try conversation.change { $0.messages?.removeAll { $0.id == message.id } }
     }
 
     /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
