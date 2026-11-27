@@ -1,10 +1,12 @@
+import Network
 import Photos
 import SwiftUI
 import UserNotifications
 import WidgetKit
 
-/// Everything both tabs show, loaded from the server. Errors from a refresh show inline (they're
-/// usually no connection); errors from something the user just did show as an alert.
+/// Everything both tabs show, loaded from the server. Errors from a refresh show in a banner above
+/// the message field (they're usually no connection); errors from something the user just did show
+/// as an alert.
 @MainActor @Observable
 final class AppModel {
     var partner: Mood?
@@ -16,6 +18,8 @@ final class AppModel {
     var messages: [ChatMessage] = []
     var play = PlayState()
     var connectionProblem: String?
+    /// A retry is under way, from the banner's Retry button or because the network came back.
+    var retrying = false
     var alert: String?
     var showSettings = false
     var showSafetyNumber = false
@@ -31,6 +35,23 @@ final class AppModel {
     var notificationsDenied = false
     /// Bumped after each successful send, to trigger haptics.
     var sentCount = 0
+
+    /// Retries as soon as the phone is back online, so the banner goes without waiting for the
+    /// live connection's backoff.
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in
+                guard let self, self.connectionProblem != nil else { return }
+                await self.retry()
+            }
+        }
+        pathMonitor.start(queue: .main)
+    }
+
+    deinit { pathMonitor.cancel() }
 
     struct Upload: Identifiable {
         let id = UUID()
@@ -82,6 +103,14 @@ final class AppModel {
         } catch {
             connectionProblem = describe(error)
         }
+    }
+
+    /// Tries the server again after a connection problem; the banner shows progress meanwhile.
+    func retry() async {
+        guard !retrying else { return }
+        retrying = true
+        await refresh()
+        retrying = false
     }
 
     /// While the app is in the foreground: refresh now, then again whenever the server says the
@@ -304,7 +333,7 @@ final class AppModel {
     }
 }
 
-/// Inline notice for refresh failures, shown at the top of both tabs.
+/// Inline notice for refresh failures, at the top of the Mood tab. The chat shows `ConnectionBanner`.
 struct ConnectionNotice: View {
     @Environment(AppModel.self) private var model
 

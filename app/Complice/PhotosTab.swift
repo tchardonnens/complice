@@ -66,9 +66,6 @@ struct PhotosTab: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        if model.connectionProblem != nil {
-                            ServiceNotice { ConnectionNotice() }
-                        }
                         IdentityChangedNotice().padding(.vertical, 6)
                         if model.canAskForNotifications || model.notificationsDenied {
                             NotificationNotice()
@@ -102,13 +99,27 @@ struct PhotosTab: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
+                // A swipe to the left over the conversation puts the keyboard away. Simultaneous,
+                // so scrolling and tapping tiles work as before.
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 20).onChanged { drag in
+                        guard typing else { return }
+                        let width = drag.translation.width
+                        if width < -40 && abs(width) > abs(drag.translation.height) * 1.5 { typing = false }
+                    }
+                )
                 // initial: also when the first load arrives, so the newest photo is in view.
                 .onChange(of: lastID, initial: true) { _, last in
                     guard let last else { return }
                     withAnimation(AppModel.motion) { proxy.scrollTo(last, anchor: .bottom) }
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    ConnectionBanner()
+                    composer
+                }
+            }
             .task {
                 while !Task.isCancelled {
                     advanceClock()
