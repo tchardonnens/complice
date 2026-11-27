@@ -8,6 +8,8 @@ xcodegen generate && open Complice.xcodeproj
 tools/testflight.sh   # archive and upload to TestFlight with the Apple account signed in to Xcode
 ```
 
+Versions are semantic (major.minor.patch). For a release, add an entry at the top of `Shared/Changelog.swift` (the app shows it in Settings › What's New) and set `MARKETING_VERSION` in `project.yml` to match; `ChangelogTests` fails when they differ. The build number is set per upload.
+
 | Folder | Contents |
 | --- | --- |
 | `Complice/` | The app: Mood and Chat tabs, settings. |

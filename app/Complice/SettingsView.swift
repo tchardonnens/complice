@@ -204,6 +204,11 @@ struct SettingsView: View {
                     Text("While Play Mood is on, the newest photo either of you sends fills the conversation's background, and goes when Play Mood ends.")
                 }
 
+                Section("About") {
+                    NavigationLink("What's New") { WhatsNewView() }
+                    LabeledContent("Version", value: appVersion)
+                }
+
                 Section("Server") {
                     TextField(defaultServer, text: $server)
                         .keyboardType(.URL)
@@ -232,6 +237,33 @@ struct SettingsView: View {
                 Text("This phone forgets its keys and your conversation. To rejoin, you'll need a new invite from your partner.")
             }
         }
+    }
+}
+
+/// "1.4.0 (2611271627)": the version, then the TestFlight build.
+private var appVersion: String {
+    let info = Bundle.main.infoDictionary
+    return "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
+}
+
+/// Every version, newest first, from `changelog`.
+struct WhatsNewView: View {
+    var body: some View {
+        List(changelog) { release in
+            Section {
+                ForEach(release.notes, id: \.self) { note in
+                    Text(note)
+                }
+            } header: {
+                HStack {
+                    Text(release.version)
+                    Spacer()
+                    Text(release.date)
+                }
+            }
+        }
+        .navigationTitle("What's New")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
