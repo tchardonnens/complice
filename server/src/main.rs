@@ -18,7 +18,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path, Query, Request, State,
+        DefaultBodyLimit, MatchedPath, Path, Query, Request, State,
     },
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -31,9 +31,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use std::{
-    collections::{BTreeSet, HashMap},
-    env, fs,
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env,
+    fmt::Write as _,
+    fs,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, Mutex};
@@ -221,6 +226,24 @@ struct App {
     events: broadcast::Sender<String>,
     /// False with SIGNUPS=closed: only couple codes already in the store are served.
     signups_open: bool,
+    metrics: Metrics,
+}
+
+/// Counters for GET /metrics on METRICS_BIND; the gauges are read from the store at scrape time.
+#[derive(Default)]
+struct Metrics {
+    started: u64,
+    /// (method, route, status) -> count
+    requests: std::sync::Mutex<BTreeMap<(String, String, u16), u64>>,
+    /// result -> count: sent, gone (app deleted), failed, skipped (no device registered)
+    pushes: std::sync::Mutex<BTreeMap<&'static str, u64>>,
+    sockets: AtomicI64,
+}
+
+impl Metrics {
+    fn push(&self, result: &'static str) {
+        *self.pushes.lock().unwrap().entry(result).or_default() += 1;
+    }
 }
 
 type Error = (StatusCode, &'static str);
@@ -229,6 +252,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[tokio::main]
 async fn main() {
     let addr = env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
+    let metrics_addr = env::var("METRICS_BIND").unwrap_or_else(|_| "0.0.0.0:9100".into());
     let path = env::var("DATA").unwrap_or_else(|_| "complice.json".into());
     let photos_dir = env::var("PHOTOS").unwrap_or_else(|_| "photos".into());
     fs::create_dir_all(&photos_dir).expect("could not create the photos directory");
@@ -261,6 +285,7 @@ async fn main() {
         apns_topic,
         events: broadcast::channel(64).0,
         signups_open: env::var("SIGNUPS").as_deref() != Ok("closed"),
+        metrics: Metrics { started: now(), ..Default::default() },
     });
     println!("signups {}", if app.signups_open { "open" } else { "closed" });
 
@@ -287,11 +312,73 @@ async fn main() {
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))
-        .with_state(app);
+        .layer(middleware::from_fn_with_state(app.clone(), count_request))
+        .with_state(app.clone());
+
+    // A port of its own, outside the Service and IngressRoute, so only Prometheus in the cluster reads it.
+    let metrics_router = Router::new().route("/metrics", get(metrics)).with_state(app);
+    let metrics_listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
+    tokio::spawn(async move { axum::serve(metrics_listener, metrics_router).await.unwrap() });
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    println!("listening on {addr}");
+    println!("listening on {addr}, metrics on {metrics_addr}");
     axum::serve(listener, router).await.unwrap();
+}
+
+async fn count_request(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let method = request.method().to_string();
+    let route = request.extensions().get::<MatchedPath>().map_or("unmatched", |p| p.as_str()).to_string();
+    let response = next.run(request).await;
+    *app.metrics.requests.lock().unwrap().entry((method, route, response.status().as_u16())).or_default() += 1;
+    response
+}
+
+async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let store = app.store.lock().await;
+    let file_bytes = |path: &str| fs::metadata(path).map_or(0, |m| m.len());
+    let photo_bytes: u64 = fs::read_dir(&app.photos_dir).map_or(0, |dir| dir.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum());
+    let text = render_metrics(&store, &app.metrics, file_bytes(&app.path), photo_bytes, app.apns.is_some(), app.signups_open);
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text)
+}
+
+/// Prometheus text format. Only counts: nothing that names a couple or a person.
+fn render_metrics(store: &Store, m: &Metrics, data_bytes: u64, photo_bytes: u64, push_on: bool, signups_open: bool) -> String {
+    let mut out = String::new();
+    let mut gauge = |name: &str, help: &str, samples: &[(&str, u64)]| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+        for (labels, value) in samples {
+            let _ = writeln!(out, "{name}{labels} {value}");
+        }
+    };
+    let couples = store.members.values().filter(|m| !m.is_empty()).count() as u64;
+    let complete = store.members.values().filter(|m| m.len() == 2).count() as u64;
+    let phones = store.members.values().map(|m| m.len() as u64).sum();
+    let photos = store.photos.values().flatten();
+    let unopened = photos.clone().filter(|p| p.opened_at.is_none()).count() as u64;
+    let opened = photos.count() as u64 - unopened;
+    let play_on = store.play.values().filter(|p| matches!(p, Play::On { .. })).count() as u64;
+    let play_requested = store.play.values().filter(|p| matches!(p, Play::Requested { .. })).count() as u64;
+    gauge("complice_couples", "Couples with at least one paired phone, and with both.", &[("{state=\"any\"}", couples), ("{state=\"complete\"}", complete)]);
+    gauge("complice_phones_paired", "Phones paired to a couple.", &[("", phones)]);
+    gauge("complice_invites_open", "Couple codes and invites not used yet.", &[("", store.invites.len() as u64)]);
+    gauge("complice_devices_registered", "Phones that allowed push notifications.", &[("", store.devices.values().map(|d| d.len() as u64).sum())]);
+    gauge("complice_photos", "Photo records on the server.", &[("{state=\"unopened\"}", unopened), ("{state=\"opened\"}", opened)]);
+    gauge("complice_inbox_waiting", "Encrypted envelopes (messages, moods, photo keys) not yet fetched.", &[("", store.inbox.values().flat_map(|i| i.values()).map(|v| v.len() as u64).sum())]);
+    gauge("complice_play_mood", "Couples in Play Mood, or invited to it.", &[("{state=\"on\"}", play_on), ("{state=\"requested\"}", play_requested)]);
+    gauge("complice_storage_bytes", "Bytes on the data volume.", &[("{kind=\"store\"}", data_bytes), ("{kind=\"photos\"}", photo_bytes)]);
+    gauge("complice_sockets_open", "Open /events WebSockets: apps in the foreground.", &[("", m.sockets.load(Ordering::Relaxed).max(0) as u64)]);
+    gauge("complice_push_enabled", "1 when the APNs key is configured.", &[("", push_on as u64)]);
+    gauge("complice_signups_open", "1 when unknown codes may start a new couple.", &[("", signups_open as u64)]);
+    gauge("process_start_time_seconds", "Start time of the server, in unix seconds.", &[("", m.started)]);
+    let _ = writeln!(out, "# HELP complice_requests_total HTTP requests by route and status.\n# TYPE complice_requests_total counter");
+    for ((method, route, status), n) in m.requests.lock().unwrap().iter() {
+        let _ = writeln!(out, "complice_requests_total{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {n}");
+    }
+    let _ = writeln!(out, "# HELP complice_pushes_total Push notifications by result.\n# TYPE complice_pushes_total counter");
+    for (result, n) in m.pushes.lock().unwrap().iter() {
+        let _ = writeln!(out, "complice_pushes_total{{result=\"{result}\"}} {n}");
+    }
+    out
 }
 
 /// Body: the photo, already encrypted on the sender's phone; its key travels through /inbox.
@@ -584,7 +671,11 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
 async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
     let code = member.couple.clone();
     let rx = app.events.subscribe();
-    Ok(ws.on_upgrade(move |socket| forward_changes(socket, rx, code)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        app.metrics.sockets.fetch_add(1, Ordering::Relaxed);
+        forward_changes(socket, rx, code).await;
+        app.metrics.sockets.fetch_sub(1, Ordering::Relaxed);
+    }))
 }
 
 async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<String>, code: String) {
@@ -621,6 +712,7 @@ impl App {
         if devices.is_empty() {
             // The usual reason a notification "doesn't arrive": the recipient never allowed them.
             println!("push skipped, recipient has no registered device: {body}");
+            self.metrics.push("skipped");
             return;
         }
         let (app, code) = (self.clone(), code.to_string());
@@ -638,15 +730,22 @@ impl App {
     /// Logs every failure; a device APNs says is gone (app deleted) is unregistered.
     async fn push(&self, code: &str, device: &Device, body: &str) {
         match self.send_push(device, body).await {
-            Ok(true) => println!("push sent ({}): {body}", if device.sandbox { "sandbox" } else { "production" }),
+            Ok(true) => {
+                self.metrics.push("sent");
+                println!("push sent ({}): {body}", if device.sandbox { "sandbox" } else { "production" })
+            }
             Ok(false) => {
+                self.metrics.push("gone");
                 let mut store = self.store.lock().await;
                 if let Some(devices) = store.devices.get_mut(code) {
                     devices.retain(|_, d| d.token != device.token);
                     let _ = self.save(&store).await;
                 }
             }
-            Err(e) => eprintln!("push failed: {e}"),
+            Err(e) => {
+                self.metrics.push("failed");
+                eprintln!("push failed: {e}")
+            }
         }
     }
 
@@ -984,6 +1083,30 @@ impl Apns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_count_without_naming_anyone() {
+        let mut store = Store::default();
+        store.members.insert("c".into(), HashMap::from([("Tom".into(), "k1".into()), ("Bella".into(), "k2".into())]));
+        store.photos.insert("c".into(), vec![Photo { id: "p".into(), from: "Tom".into(), ..Default::default() }]);
+        store.play.insert("c".into(), Play::On { since: 1 });
+        let m = Metrics::default();
+        m.push("sent");
+        m.requests.lock().unwrap().insert(("POST".into(), "/inbox".into(), 204), 3);
+        let text = render_metrics(&store, &m, 10, 20, true, false);
+        for line in [
+            "complice_couples{state=\"complete\"} 1",
+            "complice_phones_paired 2",
+            "complice_photos{state=\"unopened\"} 1",
+            "complice_play_mood{state=\"on\"} 1",
+            "complice_storage_bytes{kind=\"photos\"} 20",
+            "complice_pushes_total{result=\"sent\"} 1",
+            "complice_requests_total{method=\"POST\",route=\"/inbox\",status=\"204\"} 3",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
+        }
+        assert!(!text.contains("Tom") && !text.contains("Bella"));
+    }
 
     fn bundle(prekeys: u32) -> KeyBundle {
         let k = |id| SignedKey { id, key: "a2V5".into(), signature: "c2ln".into() };
