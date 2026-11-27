@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.50", date: "2026-11-27", notes: ["A photo you sent shows as opened once your partner opened it, even if their phone's confirmation never arrived."]),
     Release(version: "0.0.49", date: "2026-11-27", notes: ["Sending a message keeps the keyboard open, instead of closing it and opening it again."]),
     Release(version: "0.0.48", date: "2026-11-27", notes: ["Mood: the emoji circle opens the emoji keyboard straight away, and picking one moves on to the note.", "Mood: a clear Share button that says which emoji it shares; Return on the note shares too.", "The keyboard closes again: drag the conversation down or tap it, and in Mood scroll or tap Done."]),
     Release(version: "0.0.47", date: "2026-11-27", notes: ["With the chat open, a message you see sends one receipt instead of two.", "With no internet, Complice looks for your partner's phone nearby for two minutes, then stops to save battery. Retry, or reopening the app, looks again."]),

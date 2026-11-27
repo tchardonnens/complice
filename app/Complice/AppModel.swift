@@ -165,11 +165,10 @@ final class AppModel {
             if newPlay.state != "on" { previews = [:] }
             let newSecurity = try SecureChannel.status()
             var newThread = serverThread.map { photo in
-                // My photo shows opened only once their phone confirms it, not on the server's word.
-                // shortcut: a partner on a build without receipts never confirms, so the server's word counts
-                // until they do. Remove once both phones send receipts.
-                if photo.from == me, newSecurity.partnerSendsReceipts {
-                    return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: newSecurity.photosOpened[photo.id], play: photo.play, save: photo.save)
+                // My photo: their phone's receipt says when, else the server's word. A receipt can be lost (or
+                // predate receipts), and the server deleted the photo at that open anyway.
+                if photo.from == me {
+                    return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: newSecurity.photosOpened[photo.id] ?? photo.openedAt, play: photo.play, save: photo.save)
                 }
                 guard photo.openedAt == nil, let opened = unsentOpens[photo.id] else { return photo }
                 return PhotoInfo(id: photo.id, from: photo.from, at: photo.at, openedAt: opened, play: photo.play, save: photo.save)
