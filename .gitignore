@@ -9,3 +9,4 @@ build/
 server/target/
 server/complice.json
 server/photos/
+.build-sim/

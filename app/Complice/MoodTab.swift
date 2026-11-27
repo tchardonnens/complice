@@ -5,8 +5,11 @@ struct MoodTab: View {
     @AppStorage("myMood", store: sharedDefaults) private var myMood = ""
     @State private var note = ""
     @State private var emoji = ""
-    @FocusState private var focused: Bool
+    @State private var pickingEmoji = false
+    @FocusState private var writingNote: Bool
     @ScaledMetric(relativeTo: .title) private var emojiFieldSize = 34
+
+    private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
@@ -32,25 +35,48 @@ struct MoodTab: View {
                 }
 
                 Section {
-                    HStack(alignment: .top, spacing: 10) {
-                        TextField("🙂", text: $emoji)
-                            .font(.system(size: emojiFieldSize))
-                            .multilineTextAlignment(.center)
-                            .frame(width: 56, height: 56)
-                            .background(Color(.tertiarySystemFill), in: .circle)
-                            .onChange(of: emoji) { _, typed in
-                                let kept = lastEmoji(typed)
-                                if kept != typed { emoji = kept }
+                    HStack(alignment: .center, spacing: 12) {
+                        // Tapping the circle opens the emoji keyboard; picking one moves on to the note.
+                        EmojiField(emoji: $emoji, editing: $pickingEmoji, size: emojiFieldSize) {
+                            pickingEmoji = false
+                            writingNote = true
+                        }
+                        .frame(width: 56, height: 56)
+                        .background(Color(.tertiarySystemFill), in: .circle)
+                        .overlay {
+                            if emoji.isEmpty {
+                                Image("ph.smiley").resizable().frame(width: 28, height: 28)
+                                    .foregroundStyle(.secondary)
+                                    .allowsHitTesting(false)
                             }
-                            .accessibilityLabel("Emoji")
-                            .accessibilityHint("Type any emoji, from the emoji keyboard")
-                        TextField("Write anything (optional)", text: $note, axis: .vertical)
-                            .lineLimit(1...8)
-                            .padding(.vertical, 6)
+                        }
+                        .overlay {
+                            Circle().strokeBorder(Color.ink, lineWidth: 2).opacity(pickingEmoji ? 1 : 0)
+                        }
+                        .animation(AppModel.motion, value: pickingEmoji)
+                        TextField("Add a note (optional)", text: $note, axis: .vertical)
+                            .lineLimit(1...6)
+                            .focused($writingNote)
+                            .submitLabel(emoji.isEmpty ? .done : .send)
+                            // A vertical field types a newline on Return: treat it as Send (or Done) instead.
+                            .onChange(of: note) { _, typed in
+                                guard typed.contains("\n") else { return }
+                                note = typed.replacingOccurrences(of: "\n", with: "")
+                                if emoji.isEmpty { writingNote = false } else { Task { await send(emoji) } }
+                            }
                     }
-                    .focused($focused)
-                    Button { Task { await send(emoji) } } label: { Label("Share", image: "ph.paper-plane-tilt") }
+                    .padding(.vertical, 4)
+                    Button { Task { await send(emoji) } } label: {
+                        Label(emoji.isEmpty ? "Pick an Emoji to Share" : "Share \(emoji)", image: "ph.paper-plane-tilt")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(.ink)
                     .disabled(emoji.isEmpty)
+                    .listRowSeparator(.hidden)
+                    .accessibilityHint(trimmedNote.isEmpty ? "Shares this emoji with your partner" : "Shares this emoji and your note with your partner")
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
                         ForEach(moodOptions, id: \.emoji) { option in
                             MoodButton(option: option, isCurrent: option.emoji == myMood) {
@@ -65,6 +91,13 @@ struct MoodTab: View {
                     Text("Pick any emoji and write what you like, or tap a mood to share it at once. Your partner sees it here and on their widget.")
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { dismissKeyboard() }.fontWeight(.semibold)
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) { ConnectionBanner().padding(.bottom, 6) }
             .navigationTitle("Mood")
             .toolbar { SettingsButton() }
@@ -76,11 +109,16 @@ struct MoodTab: View {
     /// Clears the fields at once; if it doesn't go through, the banner's Retry sends the same mood
     /// and note again.
     private func send(_ emoji: String) async {
-        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note = trimmedNote
         self.note = ""
         self.emoji = ""
-        focused = false
+        dismissKeyboard()
         await model.sendMood(emoji, note: note)
+    }
+
+    private func dismissKeyboard() {
+        pickingEmoji = false
+        writingNote = false
     }
 }
 

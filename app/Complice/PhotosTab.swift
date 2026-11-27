@@ -113,16 +113,11 @@ struct PhotosTab: View {
                     .padding(.vertical, 8)
                 }
                 .defaultScrollAnchor(.bottom)
+                // As in Messages: drag the conversation down to put the keyboard away, or tap it.
+                // Always bouncing, so the drag works even when the conversation is too short to scroll.
                 .scrollDismissesKeyboard(.interactively)
-                // A swipe to the left over the conversation puts the keyboard away. Simultaneous,
-                // so scrolling and tapping tiles work as before.
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 20).onChanged { drag in
-                        guard typing else { return }
-                        let width = drag.translation.width
-                        if width < -40 && abs(width) > abs(drag.translation.height) * 1.5 { typing = false }
-                    }
-                )
+                .scrollBounceBehavior(.always)
+                .simultaneousGesture(TapGesture().onEnded { if typing { typing = false } })
                 // initial: also when the first load arrives, so the newest photo is in view.
                 .onChange(of: lastID, initial: true) { _, last in
                     guard let last else { return }
