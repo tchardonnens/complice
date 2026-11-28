@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.61", date: "2026-11-28", notes: ["Screen Lock opens the conversation the moment Face ID recognizes you, with no fade."]),
     Release(version: "0.0.60", date: "2026-11-28", notes: ["The arrow down to the newest message is gone from the conversation."]),
     Release(version: "0.0.59", date: "2026-11-28", notes: ["Server: deploys run on the server's own machine, from a one-time setup script."]),
     Release(version: "0.0.58", date: "2026-11-28", notes: ["Server: new versions are built and rolled out by themselves once they reach main, with no Mac needed."]),

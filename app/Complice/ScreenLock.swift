@@ -39,9 +39,8 @@ struct LockScreen: View {
         var error: NSError?
         // No passcode on this phone: there's nothing to unlock with, so a lock would shut them out.
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { return unlock() }
-        if (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Unlock Complice")) == true {
-            withAnimation(AppModel.motion) { unlock() }
-        }
+        // No animation: the conversation shows the moment Face ID says yes.
+        if (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Unlock Complice")) == true { unlock() }
     }
 }
 
