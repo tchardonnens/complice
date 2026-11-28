@@ -177,9 +177,9 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("Safety Number") {
                             if model.security?.identityChanged == true {
-                                Label("Changed", image: "ph.shield-warning-fill").foregroundStyle(.orange)
+                                badge("Changed", icon: "ph.shield-warning-fill").foregroundStyle(.orange)
                             } else if model.security?.verified == true {
-                                Label("Verified", image: "ph.shield-check-fill").foregroundStyle(.green)
+                                badge("Verified", icon: "ph.shield-check-fill").foregroundStyle(.green)
                             }
                         }
                     }
@@ -204,7 +204,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle("Screen Lock", isOn: $screenLock)
+                    Toggle("Screen Lock", isOn: $screenLock).tint(.green) // the app tint is white in dark mode
                         .disabled(!canScreenLock && !screenLock)
                     if screenLock {
                         Picker("Lock After", selection: $lockAfter) {
@@ -224,13 +224,13 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle("Sound When Sending", isOn: $sendSound)
+                    Toggle("Sound When Sending", isOn: $sendSound).tint(.green)
                 } footer: {
                     Text("A quiet sound as a message leaves. The silent switch mutes it.")
                 }
 
                 Section {
-                    Toggle("New Photos as Background", isOn: Bindable(model).photoBackdrops)
+                    Toggle("New Photos as Background", isOn: Bindable(model).photoBackdrops).tint(.green)
                 } header: {
                     Text("Play Mood")
                 } footer: {
@@ -269,6 +269,14 @@ struct SettingsView: View {
             } message: {
                 Text("This phone forgets its keys and your conversation. To rejoin, you'll need a new invite from your partner.")
             }
+        }
+    }
+
+    /// A Label here would leave a wide gap between icon and text.
+    private func badge(_ text: String, icon: String) -> some View {
+        HStack(spacing: 4) {
+            Image(icon).resizable().frame(width: 17, height: 17)
+            Text(text)
         }
     }
 }

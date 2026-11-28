@@ -74,6 +74,7 @@ struct MoodTab: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .tint(.ink)
+                    .foregroundStyle(Color(.systemBackground)) // ink is white in dark mode
                     .disabled(emoji.isEmpty)
                     .listRowSeparator(.hidden)
                     .accessibilityHint(trimmedNote.isEmpty ? "Shares this emoji with your partner" : "Shares this emoji and your note with your partner")
