@@ -28,7 +28,14 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// The message this one answers. Only its id travels: the quote is drawn from the original while
     /// it's still there, so a reply never keeps a vanished message alive.
     var replyTo: String? = nil
+    /// The emoji each of us reacted with, as this phone sees it: one each at most, as in Signal.
+    /// Kept on this phone only; a reaction travels as its own payload.
+    var myReaction: String? = nil
+    var theirReaction: String? = nil
 }
+
+/// The reactions offered on a message's menu, Signal's six.
+let reactionChoices = ["❤️", "👍", "👎", "😂", "😮", "😢"]
 
 /// What the partner's phone confirms, end to end, about something I sent. The server can't forge one.
 enum ReceiptKind: String, Codable, CaseIterable {

@@ -12,6 +12,8 @@ enum Payload: Codable {
     case receipt(kind: ReceiptKind, ids: [String])
     /// Sent before messages that waited on my phone: the partner's input waits until they're in.
     case catchUp(ids: [String])
+    /// The sender's reaction to a message; nil takes it back. Older builds can't read it and drop it.
+    case reaction(id: String, emoji: String?)
 }
 
 enum ChannelError: LocalizedError {
@@ -278,7 +280,7 @@ enum SecureChannel {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
-        case .message, .receipt, .catchUp: return false
+        case .message, .receipt, .catchUp, .reaction: return false
         }
         return true
     }
@@ -288,6 +290,7 @@ enum SecureChannel {
         case .message(let message): conversation.receive(message)
         case .receipt(let kind, let ids): conversation.apply(kind, ids, now: .now)
         case .catchUp(let ids): conversation.expect(ids, now: .now)
+        case .reaction(let id, let emoji): conversation.react(id, mine: false, emoji)
         case .mood, .photoKey: break
         }
     }
@@ -425,6 +428,18 @@ enum SecureChannel {
         }
         if !waiting { try await API.unsendEnvelope(message.id) }
         try conversation.change { $0.messages?.removeAll { $0.id == message.id } }
+    }
+
+    /// Keeps my reaction here at once, then sends it through the ratchet; if it can't go, the
+    /// reaction it replaced comes back.
+    static func react(to id: String, with emoji: String?, replacing previous: String?) async throws {
+        try conversation.change { $0.react(id, mine: true, emoji) }
+        do {
+            try await send(.reaction(id: id, emoji: emoji))
+        } catch {
+            try? conversation.change { $0.react(id, mine: true, previous) }
+            throw error
+        }
     }
 
     /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
