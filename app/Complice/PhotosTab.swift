@@ -27,7 +27,7 @@ struct PhotosTab: View {
     /// Where the conversation ends and the composer begins, in the scroll view's space.
     @State private var conversationBottom = CGFloat.infinity
     /// How far up the conversation is scrolled. As in Signal, what arrives scrolls into view only
-    /// when you're at the bottom; scrolled up, a button takes you down and counts what's new.
+    /// when you're at the bottom.
     @State private var scrolled = ScrollSpot()
     /// The message my next one answers, chosen by swiping it right (or Reply in its menu).
     @State private var replyingTo: ChatMessage?
@@ -158,14 +158,6 @@ struct PhotosTab: View {
                     if typing, tap.location.y < conversationBottom { typing = false }
                 })
                 .onScrollSpotChange { scrolled = $0 }
-                .overlay(alignment: .bottomTrailing) {
-                    ZStack {
-                        if showJump {
-                            jumpToNewest { if let lastID { withAnimation(AppModel.motion) { proxy.scrollTo(lastID, anchor: .bottom) } } }
-                        }
-                    }
-                    .animation(AppModel.motion, value: showJump)
-                }
                 // initial: also when the first load arrives, so the newest photo is in view. Scrolled
                 // up to read, only what I send takes me down.
                 .onChange(of: lastID, initial: true) { _, last in
@@ -250,35 +242,6 @@ struct PhotosTab: View {
         case .message(let message): return message.from == model.me
         case nil: return false
         }
-    }
-
-    /// Their messages that haven't been on screen yet.
-    private var unread: Int { model.messages.filter { $0.from != model.me && $0.seenAt == nil }.count }
-
-    private var showJump: Bool { scrolled.pageUp || (!scrolled.nearBottom && unread > 0) }
-
-    /// Bottom right, over the conversation: back to the newest, with how many of theirs are new.
-    private func jumpToNewest(_ jump: @escaping () -> Void) -> some View {
-        Button(action: jump) {
-            Image("ph.arrow-down").resizable().frame(width: 20, height: 20).frame(width: 40, height: 40).glass(.circle)
-        }
-        .overlay(alignment: .top) {
-            if unread > 0 {
-                Text(unread, format: .number)
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Color(.systemBackground))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary, in: .capsule)
-                    .offset(y: -10)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .accessibilityLabel(unread > 0 ? "\(unread) new, go to the newest" : "Go to the newest")
-        .padding(.trailing, 14)
-        .padding(.bottom, 10)
-        .transition(.scale(scale: 0.6).combined(with: .opacity))
-        .animation(AppModel.motion, value: unread)
     }
 
     /// Tiles slide in from the bottom and dissolve when they vanish. An upload tile `vanishes: false`:
@@ -475,8 +438,6 @@ extension AnyTransition {
 private struct ScrollSpot: Equatable {
     /// At the bottom, or close enough that what arrives should scroll into view.
     var nearBottom = true
-    /// Scrolled up by more than a screen: the way down is worth a button.
-    var pageUp = false
 }
 
 private extension View {
@@ -487,7 +448,7 @@ private extension View {
             onScrollGeometryChange(for: ScrollSpot.self) { geometry in
                 let below = geometry.contentSize.height + geometry.contentInsets.bottom
                     - geometry.containerSize.height - geometry.contentOffset.y
-                return ScrollSpot(nearBottom: below < 80, pageUp: below > geometry.containerSize.height)
+                return ScrollSpot(nearBottom: below < 80)
             } action: { _, spot in
                 action(spot)
             }
