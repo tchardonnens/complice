@@ -196,13 +196,7 @@ struct PhotosTab: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { SettingsButton() }
-                ToolbarItem(placement: .principal) {
-                    ZStack {
-                        if !model.playOn, let partner = model.partnerKnown { Text(partner).font(.headline) }
-                        PlayMoodTitle()
-                    }
-                    .animation(AppModel.motion, value: model.playOn)
-                }
+                ToolbarItem(placement: .principal) { ChatTitle() }
                 ToolbarItem(placement: .topBarTrailing) { PlayMoodMenu() }
             }
             .safeAreaInset(edge: .top, spacing: 0) { PlayInviteBanner() }

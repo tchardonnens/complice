@@ -86,30 +86,32 @@ private struct PlayMark: View {
     }
 }
 
-/// In the navigation bar while Play Mood is on.
-struct PlayMoodTitle: View {
+/// In the middle of the navigation bar: the partner's name, as in Messages, with Play Mood under it
+/// while it's on.
+struct ChatTitle: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.playOn {
-            Label {
-                Text("Play Mood").font(.subheadline.weight(.semibold))
-            } icon: {
-                Image("ph.infinity-bold").resizable().frame(width: 16, height: 16)
+        VStack(spacing: 0) {
+            if let partner = model.partnerKnown { Text(partner).font(.headline) }
+            if model.playOn {
+                // Not a Label: the toolbar would show only its icon.
+                HStack(spacing: 3) {
+                    Image("ph.infinity-bold").resizable().frame(width: 12, height: 12)
+                    Text("Play Mood")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.play)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.play, in: .capsule)
-            .transition(.scale(scale: 0.8).combined(with: .opacity))
-            .accessibilityLabel("Play Mood is on")
         }
+        .animation(AppModel.motion, value: model.playOn)
+        .accessibilityElement(children: .combine)
     }
 }
 
 /// Behind the conversation while Play Mood is on: the newest photo either of you sent in it,
-/// dimmed so the bubbles stay readable, or, before any photo, a glow of the Play Mood color from
-/// the top (also when Settings › Play Mood turns photo backgrounds off). The photo dissolves away when Play Mood ends, like the photos themselves.
+/// dimmed so the bubbles stay readable. The photo dissolves away when Play Mood ends, like the photos themselves.
 struct PlayMoodBackdrop: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -118,9 +120,6 @@ struct PlayMoodBackdrop: View {
 
     var body: some View {
         ZStack {
-            if model.playOn {
-                glow.transition(.opacity)
-            }
             if let photo {
                 PhotoBackdrop(image: photo.image)
                     .id(photo.id) // a new photo is a new view: the old one fades out under it
@@ -128,20 +127,8 @@ struct PlayMoodBackdrop: View {
             }
         }
         .ignoresSafeArea()
-        .animation(.easeInOut(duration: 0.6), value: model.playOn)
         .animation(AppModel.vanish, value: photo?.id)
         .accessibilityHidden(true)
-    }
-
-    private var glow: some View {
-        LinearGradient(
-            stops: [
-                .init(color: Color.play.opacity(0.22), location: 0),
-                .init(color: Color.play.opacity(0.08), location: 0.45),
-                .init(color: Color.play.opacity(0.04), location: 1),
-            ],
-            startPoint: .top, endPoint: .bottom
-        )
     }
 }
 
