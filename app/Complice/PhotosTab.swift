@@ -28,6 +28,14 @@ struct PhotosTab: View {
     /// How far up the conversation is scrolled. As in Signal, what arrives scrolls into view only
     /// when you're at the bottom; scrolled up, a button takes you down and counts what's new.
     @State private var scrolled = ScrollSpot()
+    /// The message my next one answers, chosen by swiping it right (or Reply in its menu).
+    @State private var replyingTo: ChatMessage?
+    /// A message is being swiped sideways: the conversation holds still meanwhile.
+    @State private var swiping = false
+    /// The message whose details are open, chosen by swiping it left (or Info in its menu).
+    @State private var info: ChatMessage?
+    /// The original a quote was tapped for, pulsing once the conversation has scrolled to it.
+    @State private var highlighted: String?
 
     /// Photos come from the server, messages from this phone; both show in one timeline.
     enum Entry: Identifiable {
@@ -75,6 +83,7 @@ struct PhotosTab: View {
     struct Flying {
         let id = UUID().uuidString
         let text: String
+        let replyTo: String?
     }
 
     /// The viewer opens on tap and the photo arrives while it slides up; `image` is nil until then.
@@ -111,7 +120,10 @@ struct PhotosTab: View {
                                 let joinsPrevious: Bool = previous?.message.map { clusters($0, message) } ?? false
                                 let joinsNext: Bool = next?.message.map { clusters(message, $0) } ?? false
                                 MessageBubble(message: message, mine: message.from == model.me, showStatus: message.id == lastMine,
-                                              first: !joinsPrevious, last: !joinsNext, sendSpace: sendSpace)
+                                              first: !joinsPrevious, last: !joinsNext, quote: quote(for: message.replyTo),
+                                              highlighted: highlighted == message.id, swiping: $swiping, sendSpace: sendSpace,
+                                              onReply: { reply(to: message) }, onInfo: { info = message },
+                                              onQuote: { jump(to: $0, with: proxy) })
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
                                     .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
@@ -127,6 +139,7 @@ struct PhotosTab: View {
                     .padding(.vertical, 8)
                 }
                 .defaultScrollAnchor(.bottom)
+                .scrollDisabled(swiping)
                 // As in Messages: drag the conversation down to put the keyboard away, or tap it.
                 // Always bouncing, so the drag works even when the conversation is too short to scroll.
                 .scrollDismissesKeyboard(.interactively)
@@ -155,6 +168,7 @@ struct PhotosTab: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     ConnectionBanner()
+                    if let replyingTo { replyBar(replyingTo) }
                     if let catchingUp = model.catchingUp {
                         Label { Text(catchingUp) } icon: { ProgressView().controlSize(.mini) }
                             .font(.footnote.weight(.medium))
@@ -165,7 +179,13 @@ struct PhotosTab: View {
                     composer
                 }
                 .animation(AppModel.motion, value: model.catchingUp)
+                .animation(AppModel.motion, value: replyingTo?.id)
             }
+            // The message being answered vanished meanwhile: nothing to answer any more.
+            .onChange(of: model.messages.map(\.id)) { _, ids in
+                if let replyingTo, !ids.contains(replyingTo.id) { self.replyingTo = nil }
+            }
+            .sheet(item: $info) { MessageInfo(id: $0.id) }
             .task {
                 while !Task.isCancelled {
                     advanceClock()
@@ -279,7 +299,7 @@ struct PhotosTab: View {
                 .overlay(alignment: .leading) {
                     // Sits exactly over the typed text (same 14 pt inset), then flies to its place.
                     if let flying {
-                        BubbleText(text: flying.text, mine: true)
+                        BubbleText(text: flying.text, mine: true, quote: quote(for: flying.replyTo))
                             .matchedGeometryEffect(id: flying.id, in: sendSpace, properties: .position)
                             .transition(.identity)
                             .onAppear { Task { @MainActor in land() } } // next turn: after this frame is laid out
@@ -318,11 +338,12 @@ struct PhotosTab: View {
         if reduceMotion {
             let pending = withAnimation(AppModel.motion) {
                 draft = ""
-                return model.post(text)
+                defer { replyingTo = nil }
+                return model.post(text, replyTo: replyingTo?.id)
             }
             deliver(pending)
         } else {
-            flying = Flying(text: text)
+            flying = Flying(text: text, replyTo: replyingTo?.id)
         }
     }
 
@@ -332,9 +353,58 @@ struct PhotosTab: View {
         let pending = withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
             self.flying = nil
             draft = ""
-            return model.post(flying.text, id: flying.id)
+            replyingTo = nil
+            return model.post(flying.text, id: flying.id, replyTo: flying.replyTo)
         }
         deliver(pending)
+    }
+
+    /// Answering a message, as in Signal: the field opens with the message shown above it.
+    private func reply(to message: ChatMessage) {
+        withAnimation(AppModel.motion) { replyingTo = message }
+        typing = true
+    }
+
+    /// What a reply shows of the message it answers, from the original while it's still here.
+    private func quote(for id: String?) -> Quote? {
+        guard let id else { return nil }
+        guard let original = model.messages.first(where: { $0.id == id }) else { return Quote(id: id, from: nil, text: nil) }
+        return Quote(id: id, from: original.from == model.me ? "You" : original.from, text: original.text)
+    }
+
+    /// A tap on a quote scrolls to the original, which then pulses so it's easy to spot.
+    private func jump(to id: String, with proxy: ScrollViewProxy) {
+        withAnimation(AppModel.motion) { proxy.scrollTo("message-" + id, anchor: .center) }
+        Task {
+            try? await Task.sleep(for: .seconds(0.35))
+            highlighted = id
+            try? await Task.sleep(for: .seconds(0.6))
+            if highlighted == id { highlighted = nil }
+        }
+    }
+
+    /// Above the field while answering: who and what, and a way to stop.
+    private func replyBar(_ message: ChatMessage) -> some View {
+        HStack(spacing: 10) {
+            Capsule().fill(model.playOn ? Color.play : Color.primary).frame(width: 3)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(message.from == model.me ? "Replying to yourself" : "Replying to \(message.from)")
+                    .font(.caption.weight(.semibold))
+                Text(message.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button { withAnimation(AppModel.motion) { replyingTo = nil } } label: {
+                Image("ph.x").resizable().frame(width: 16, height: 16).frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("Cancel Reply")
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, 12)
+        .padding(.vertical, 4)
+        .glass(.rect(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     /// If sending fails the bubble goes and, unless something new was typed, the text comes back.
@@ -435,8 +505,16 @@ private struct MessageBubble: View {
     /// First and last of its group.
     let first: Bool
     let last: Bool
+    /// The message it answers, if it's a reply.
+    let quote: Quote?
+    /// Just jumped to from a reply's quote.
+    let highlighted: Bool
+    @Binding var swiping: Bool
     /// Shared with the message field, so a message I send flies from there to here.
     let sendSpace: Namespace.ID
+    let onReply: () -> Void
+    let onInfo: () -> Void
+    let onQuote: (String) -> Void
 
     var body: some View {
         HStack {
@@ -451,6 +529,13 @@ private struct MessageBubble: View {
         .animation(AppModel.motion, value: last)
     }
 
+    private var swipeable: some View {
+        BubbleText(text: message.text, mine: mine, first: first, last: last, quote: quote, onQuote: onQuote)
+            .scaleEffect(highlighted ? 1.06 : 1, anchor: mine ? .trailing : .leading)
+            .animation(.spring(response: 0.3, dampingFraction: 0.5), value: highlighted)
+            .modifier(MessageSwipe(swiping: $swiping, onReply: onReply, onInfo: onInfo))
+    }
+
     /// Seen, it's on its way out: a ring beside it runs down to when it vanishes.
     private var vanishing: Date? {
         guard let seenAt = message.seenAt, !(message.play && model.playOn) else { return nil }
@@ -458,10 +543,12 @@ private struct MessageBubble: View {
     }
 
     private var bubble: some View {
-        BubbleText(text: message.text, mine: mine, first: first, last: last)
+        swipeable
             .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
             .contextMenu {
+                Button(action: onReply) { Label("Reply", image: "ph.arrow-bend-up-left") }
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                Button(action: onInfo) { Label("Info", image: "ph.info") }
                 if model.canUnsend(message) {
                     Button(role: .destructive) { Task { await model.unsend(message) } } label: { Label("Delete", image: "ph.trash") }
                 }
@@ -561,8 +648,15 @@ private struct MessageFooter: View {
     }
 }
 
+/// What a reply shows of the message it answers; no text once the original has vanished.
+struct Quote: Equatable {
+    let id: String
+    let from: String?
+    let text: String?
+}
+
 /// The bubble itself, also drawn over the message field while a message I send takes off. One to
-/// five emoji alone show large, with no bubble, as in Signal.
+/// five emoji alone show large, with no bubble, as in Signal. A reply carries its quote on top.
 private struct BubbleText: View {
     @Environment(\.playMood) private var playMood
     @Environment(\.overPhoto) private var overPhoto
@@ -571,17 +665,23 @@ private struct BubbleText: View {
     let mine: Bool
     var first = true
     var last = true
+    var quote: Quote? = nil
+    var onQuote: ((String) -> Void)? = nil
 
     var body: some View {
-        if let count = jumboEmojiCount(text) {
+        if quote == nil, let count = jumboEmojiCount(text) {
             Text(text)
                 .font(.system(size: bodySize * CGFloat(jumboEmojiScale(count))))
                 .padding(.horizontal, 2)
         } else {
-            Text(text)
-                .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
+            VStack(alignment: .leading, spacing: 6) {
+                if let quote { quoted(quote) }
+                Text(text)
+            }
+                .foregroundStyle(textColor)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+                .padding(.top, quote == nil ? 9 : 8)
+                .padding(.bottom, 9)
                 .background {
                     if overPhoto && !mine {
                         shape.fill(.regularMaterial)
@@ -592,6 +692,30 @@ private struct BubbleText: View {
                 .animation(AppModel.motion, value: playMood)
                 .animation(AppModel.motion, value: overPhoto)
         }
+    }
+
+    private var textColor: Color { mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary }
+
+    /// Signal's quote: a bar, who wrote it and two lines of it, on a tint of the bubble. A tap goes to it.
+    private func quoted(_ quote: Quote) -> some View {
+        HStack(spacing: 8) {
+            Capsule().fill(textColor.opacity(0.6)).frame(width: 3)
+            VStack(alignment: .leading, spacing: 1) {
+                if let from = quote.from { Text(from).font(.caption.weight(.semibold)) }
+                Text(quote.text ?? "Message gone").font(.caption).italic(quote.text == nil).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(textColor.opacity(0.85))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .background(textColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, -6)
+        .contentShape(.rect)
+        .onTapGesture { if quote.text != nil { onQuote?(quote.id) } }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(quote.text.map { "Reply to \(quote.from ?? ""): \($0)" } ?? "Reply to a message that's gone")
     }
 
     /// Round, except the corners on my side that touch the next or previous message of the group.
@@ -612,6 +736,179 @@ private struct BubbleText: View {
         case (true, false): .primary
         case (false, true): Color.play.opacity(0.14)
         case (false, false): Color(.secondarySystemBackground)
+        }
+    }
+}
+
+/// Swipe a message right to answer it, left for its details, as in Signal. It follows the finger;
+/// past 55 pt a light tap and a bounce of the icon say that letting go will do it, and it springs
+/// back. Only a sideways swipe starts it, so scrolling is untouched. iOS 18 and later; before, the
+/// same actions are in the message's menu.
+private struct MessageSwipe: ViewModifier {
+    @Binding var swiping: Bool
+    let onReply: () -> Void
+    let onInfo: () -> Void
+    @State private var offset: CGFloat = 0
+    /// 1 past the reply threshold, -1 past the info one, 0 neither.
+    @State private var armed = 0
+    private let threshold: CGFloat = 55
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+                .offset(x: shown)
+                .overlay(alignment: .leading) {
+                    icon("ph.arrow-bend-up-left", active: armed == 1, progress: offset / threshold)
+                        .offset(x: shown - 40)
+                }
+                .overlay(alignment: .trailing) {
+                    icon("ph.info", active: armed == -1, progress: -offset / threshold)
+                        .offset(x: shown + 40)
+                }
+                .gesture(HorizontalPan(changed: changed, ended: ended))
+                .accessibilityAction(named: "Reply", onReply)
+                .accessibilityAction(named: "Info", onInfo)
+        } else {
+            content
+        }
+    }
+
+    /// Follows the finger up to the threshold, then gives way slowly.
+    private var shown: CGFloat {
+        let distance = abs(offset)
+        guard distance > threshold else { return offset }
+        return (offset < 0 ? -1 : 1) * (threshold + (distance - threshold) * 0.25)
+    }
+
+    private func icon(_ name: String, active: Bool, progress: CGFloat) -> some View {
+        Image(name).resizable().frame(width: 18, height: 18)
+            .frame(width: 30, height: 30)
+            .background(.ultraThinMaterial, in: .circle)
+            .foregroundStyle(active ? Color.primary : Color.secondary)
+            .scaleEffect(active ? 1.16 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.45), value: active)
+            .opacity(min(1, max(0, progress)))
+            .accessibilityHidden(true)
+    }
+
+    private func changed(_ x: CGFloat) {
+        if !swiping { swiping = true }
+        offset = x
+        let side = x >= threshold ? 1 : (x <= -threshold ? -1 : 0)
+        if side != armed {
+            armed = side
+            if side != 0 { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        }
+    }
+
+    private func ended(_ x: CGFloat) {
+        let action = armed
+        armed = 0
+        swiping = false
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) { offset = 0 }
+        if action == 1 { onReply() } else if action == -1 { onInfo() }
+    }
+}
+
+/// A pan that only starts when the finger moves sideways, and lets the conversation's scrolling be.
+@available(iOS 18, *)
+private struct HorizontalPan: UIGestureRecognizerRepresentable {
+    let changed: (CGFloat) -> Void
+    let ended: (CGFloat) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let x = pan.translation(in: pan.view).x
+        switch pan.state {
+        case .began, .changed: changed(x)
+        case .ended: ended(x)
+        default: ended(0) // cancelled: nothing happens
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: pan.view)
+            return abs(velocity.x) > abs(velocity.y) * 1.5
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+    }
+}
+
+/// A message's details, as Signal shows on a left swipe: when it was sent, reached their phone and
+/// was seen, and when it disappears. It closes onto "Message gone" if it vanishes meanwhile.
+private struct MessageInfo: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let message = model.messages.first(where: { $0.id == id }) {
+                    details(message)
+                } else {
+                    ContentUnavailableView("Message gone", image: "ph.hourglass", description: Text("It disappeared."))
+                }
+            }
+            .navigationTitle("Message Info")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func details(_ message: ChatMessage) -> some View {
+        let mine = message.from == model.me
+        return List {
+            Section { Text(message.text).lineLimit(6) }
+            Section {
+                row(mine ? "Sent" : "Received", message.at)
+                if mine {
+                    row("Delivered", message.deliveredAt)
+                    row("Seen", message.seenAt)
+                } else {
+                    row("Seen", message.seenAt)
+                }
+            } footer: {
+                if mine && model.security?.partnerSendsReceipts != true {
+                    Text("\(model.partnerName)'s phone doesn't confirm delivery yet.")
+                }
+            }
+            Section {
+                if message.play && model.playOn {
+                    Label("Kept while Play Mood is on", image: "ph.infinity")
+                } else if let seenAt = message.seenAt {
+                    Label { Text("Disappears in \(Text(timerInterval: Date.now...max(Date.now, seenAt.addingTimeInterval(vanishAfter)), countsDown: true))") }
+                        icon: { Image("ph.hourglass") }
+                        .monospacedDigit()
+                } else {
+                    Label("Disappears 30 seconds after it's seen", image: "ph.hourglass")
+                }
+            }
+        }
+    }
+
+    private func row(_ title: LocalizedStringKey, _ date: Date?) -> some View {
+        LabeledContent(title) {
+            if let date {
+                Text(date, format: .dateTime.hour().minute().second())
+            } else {
+                Text("Not yet")
+            }
         }
     }
 }

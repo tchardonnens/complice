@@ -28,3 +28,14 @@ final class BubbleTests: XCTestCase {
                        "a new day starts a new group")
     }
 }
+
+final class ReplyTests: XCTestCase {
+    func testAReplyCarriesOnlyTheIdOfWhatItAnswers() throws {
+        let reply = ChatMessage(id: "b", from: "Tom", text: "yes!", at: Date(timeIntervalSince1970: 1), replyTo: "a")
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(reply))
+        XCTAssertEqual(decoded.replyTo, "a")
+        let older = #"{"id":"c","from":"Tom","text":"hi","at":0,"play":false}"#
+        XCTAssertNil(try JSONDecoder().decode(ChatMessage.self, from: Data(older.utf8)).replyTo,
+                     "a message from a phone without replies still reads")
+    }
+}

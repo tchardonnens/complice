@@ -467,8 +467,8 @@ final class AppModel {
 
     /// Puts my message on screen at once, with whatever animation the caller wraps it in.
     /// `deliver` then sends it.
-    func post(_ text: String, id: String = UUID().uuidString) -> ChatMessage {
-        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn)
+    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil) -> ChatMessage {
+        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo)
         sendingIDs.insert(pending.id)
         messages.append(pending)
         return pending

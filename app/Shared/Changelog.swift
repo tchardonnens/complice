@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.54", date: "2026-11-28", notes: ["Swipe a message right to reply to it. Your reply shows the message it answers; tap that to jump back to it. Once the original disappears, the reply says so.", "Swipe a message left to see when it was sent, delivered and seen, and when it disappears.", "Reply and Info are also in a message's menu: touch and hold it."]),
     Release(version: "0.0.53", date: "2026-11-28", notes: ["Messages sent close together sit together, with the time once under the last of them.", "A seen message shows a small ring beside it that runs down to when it disappears.", "One to five emoji on their own show large, without a bubble.", "Scrolled up to read? New messages no longer pull you down. A button takes you to the newest and counts what's new."]),
     Release(version: "0.0.52", date: "2026-11-27", notes: ["The keyboard stays put when a message or a read receipt arrives. While the chat catches up, you can keep typing; only Send waits."]),
     Release(version: "0.0.51", date: "2026-11-27", notes: ["Changed your mind? Touch and hold a message that hasn't reached your partner's phone, or a photo they haven't opened, and choose Delete. It's gone for both of you.", "Server: a message or an unopened photo can be taken back by the person who sent it."]),
