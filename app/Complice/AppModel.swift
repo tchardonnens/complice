@@ -604,8 +604,16 @@ final class AppModel {
 
     private static func isGone(_ error: Error) -> Bool { (error as? API.Failure)?.status == 404 }
 
-    /// When I last sent an unconfirmed message again, so it doesn't offer Resend again at once.
+    /// When I last sent an unconfirmed message again, so it doesn't offer Send Again again at once.
     var resentAt: [String: Date] = [:]
+
+    /// Mine, on the server for over a minute and still not confirmed by their phone: the long-press
+    /// menu offers Send Again, in case their phone couldn't read it.
+    func mightBeLost(_ message: ChatMessage) -> Bool {
+        guard message.from == me, security?.partnerSendsReceipts == true, message.deliveredAt == nil,
+              !isSending(message), security?.queued.contains(message.id) != true else { return false }
+        return Date.now.timeIntervalSince(resentAt[message.id] ?? message.at) > undeliveredAfter
+    }
 
     /// Sends my message again when their phone hasn't confirmed it, say because it couldn't decrypt it.
     func resend(_ message: ChatMessage) async {

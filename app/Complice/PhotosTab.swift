@@ -582,6 +582,9 @@ private struct MessageBubble: View {
                 Button(action: onReply) { Label("Reply", image: "ph.arrow-bend-up-left") }
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
                 Button(action: onInfo) { Label("Info", image: "ph.info") }
+                if model.mightBeLost(message) {
+                    Button { Task { await model.resend(message) } } label: { Label("Send Again", image: "ph.arrow-clockwise") }
+                }
                 if model.canUnsend(message) {
                     Button(role: .destructive) { Task { await model.unsend(message) } } label: { Label("Delete", image: "ph.trash") }
                 }
@@ -623,8 +626,8 @@ private struct VanishTimer: View {
 }
 
 /// Under a message: the time, once for its group, and under mine how far it got: Sending…, Sent,
-/// Delivered or Seen, each confirmed by their phone, not the server. Still unconfirmed after a
-/// minute, it says so and offers to send it again.
+/// Delivered or Seen, each confirmed by their phone, not the server. Sent means the server has it:
+/// it waits there until their phone comes for it, so it isn't called a failure.
 private struct MessageFooter: View {
     @Environment(AppModel.self) private var model
     let message: ChatMessage
@@ -633,29 +636,16 @@ private struct MessageFooter: View {
     let showStatus: Bool
 
     var body: some View {
-        if mine {
-            TimelineView(.periodic(from: .now, by: 5)) { context in
-                line(late: isLate(at: context.date))
-            }
-            .animation(AppModel.motion, value: label)
-        } else {
-            line(late: false)
-        }
+        line.animation(AppModel.motion, value: label)
     }
 
-    @ViewBuilder private func line(late: Bool) -> some View {
-        let status = mine && (showStatus || late || queued)
+    @ViewBuilder private var line: some View {
+        let status = mine && (showStatus || queued)
         if showTime || status {
             HStack(spacing: 4) {
                 if showTime { Text(message.at, format: .dateTime.hour().minute()) }
                 if showTime && status { Text(verbatim: "·") }
-                if status { Text(late ? "Not delivered yet" : label) }
-                if late {
-                    Button("Resend") { Task { await model.resend(message) } }
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.primary)
-                        .padding(.leading, 2)
-                }
+                if status { Text(label) }
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -674,11 +664,6 @@ private struct MessageFooter: View {
         guard receipts else { return "Sent" }
         if message.seenAt != nil { return "Seen" }
         return message.deliveredAt != nil ? "Delivered" : "Sent"
-    }
-
-    private func isLate(at now: Date) -> Bool {
-        guard receipts, message.deliveredAt == nil, !model.isSending(message), !queued else { return false }
-        return now.timeIntervalSince(model.resentAt[message.id] ?? message.at) > undeliveredAfter
     }
 }
 
