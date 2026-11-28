@@ -25,6 +25,9 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var seenAt: Date? = nil
     /// Mine only: when their receipt said it reached their phone.
     var deliveredAt: Date? = nil
+    /// The message this one answers. Only its id travels: the quote is drawn from the original while
+    /// it's still there, so a reply never keeps a vanished message alive.
+    var replyTo: String? = nil
 }
 
 /// What the partner's phone confirms, end to end, about something I sent. The server can't forge one.
