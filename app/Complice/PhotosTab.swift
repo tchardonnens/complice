@@ -125,7 +125,8 @@ struct PhotosTab: View {
                                               first: !joinsPrevious, last: !joinsNext, quote: quote(for: message.replyTo),
                                               highlighted: highlighted == message.id, swiping: $swiping, sendSpace: sendSpace,
                                               onReply: { reply(to: message) }, onInfo: { info = message },
-                                              onQuote: { jump(to: $0, with: proxy) })
+                                              onQuote: { jump(to: $0, with: proxy) },
+                                              onReact: { emoji in Task { await model.react(to: message, with: emoji) } })
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
                                     .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
@@ -528,6 +529,7 @@ private struct MessageBubble: View {
     let onReply: () -> Void
     let onInfo: () -> Void
     let onQuote: (String) -> Void
+    let onReact: (String) -> Void
 
     var body: some View {
         HStack {
@@ -539,7 +541,41 @@ private struct MessageBubble: View {
             if !mine { Spacer(minLength: 60) }
         }
         .padding(.top, first ? 10 : 2)
+        .padding(.top, reactions.isEmpty ? 0 : 12) // room for the badge that sits on the top corner
         .animation(AppModel.motion, value: last)
+        .animation(.spring(response: 0.3, dampingFraction: 0.55), value: reactions)
+    }
+
+    /// Theirs first, then mine, the same emoji once with a count.
+    private var reactions: [String] { [message.theirReaction, message.myReaction].compactMap { $0 } }
+
+    /// Sits on the bubble's inner top corner, clear of the time and status below it.
+    @ViewBuilder private var reactionBadge: some View {
+        if !reactions.isEmpty {
+            let both = reactions.count == 2 && reactions[0] == reactions[1]
+            HStack(spacing: 2) {
+                if both {
+                    Text(reactions[0])
+                    Text(verbatim: "2").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(reactions.enumerated()), id: \.offset) { Text($0.element) }
+                }
+            }
+            .font(.system(size: 14))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(.regularMaterial, in: .capsule)
+            .overlay(Capsule().stroke(Color(.systemBackground), lineWidth: 2))
+            .offset(x: mine ? -10 : 10, y: -16)
+            .transition(.scale(scale: 0.3).combined(with: .opacity))
+            .onTapGesture { if let mine = message.myReaction { onReact(mine) } } // a tap takes mine back
+            .accessibilityLabel(reactionsLabel)
+        }
+    }
+
+    private var reactionsLabel: String {
+        [message.theirReaction.map { "\(message.from == model.me ? model.partnerName : message.from) reacted \($0)" },
+         message.myReaction.map { "you reacted \($0)" }].compactMap { $0 }.joined(separator: ", ")
     }
 
     private var swipeable: some View {
@@ -558,7 +594,18 @@ private struct MessageBubble: View {
     private var bubble: some View {
         swipeable
             .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
+            // Double-tap for a heart, or take it back.
+            .onTapGesture(count: 2) { onReact("❤️") }
+            .sensoryFeedback(.impact(weight: .light), trigger: message.myReaction) { _, new in new != nil }
+            .overlay(alignment: mine ? .topLeading : .topTrailing) { reactionBadge }
             .contextMenu {
+                // Signal's reaction bar, as a row of emoji at the top of the menu.
+                ControlGroup {
+                    ForEach(reactionChoices, id: \.self) { emoji in
+                        Button { onReact(emoji) } label: { Text(emoji) }
+                    }
+                }
+                .controlGroupStyle(.palette)
                 Button(action: onReply) { Label("Reply", image: "ph.arrow-bend-up-left") }
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
                 Button(action: onInfo) { Label("Info", image: "ph.info") }
@@ -575,7 +622,8 @@ private struct MessageBubble: View {
                 }
             }
             .animation(AppModel.motion, value: vanishing)
-            .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
+            .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))\(reactions.isEmpty ? "" : ", " + reactionsLabel)")
+            .accessibilityAction(named: "React with a heart") { onReact("❤️") }
     }
 }
 

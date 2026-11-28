@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.55" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.56" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -43,6 +43,7 @@ targets:
         UILaunchScreen: {}
         NSCameraUsageDescription: Complice uses the camera to take a view-once photo for your partner.
         NSPhotoLibraryAddUsageDescription: Complice saves a Play Mood photo to your library when its sender allows it.
+        NSFaceIDUsageDescription: Complice uses Face ID to unlock when Screen Lock is on.
         # Nearby.swift: only while Complice can't reach the internet.
         NSLocalNetworkUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
         NSBluetoothAlwaysUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.

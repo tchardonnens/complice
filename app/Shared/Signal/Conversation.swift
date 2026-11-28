@@ -87,6 +87,13 @@ struct Conversation: Codable, Equatable {
         messages = all
     }
 
+    /// A reaction to a message, mine or theirs; nil takes it back. A message that's gone takes none.
+    mutating func react(_ id: String, mine: Bool, _ emoji: String?) {
+        guard var all = messages, let i = all.firstIndex(where: { $0.id == id }) else { return }
+        if mine { all[i].myReaction = emoji } else { all[i].theirReaction = emoji }
+        messages = all
+    }
+
     /// Stamps newly shown messages (queueing their seen receipts), then deletes the ones that have vanished.
     mutating func updateMessages(seen: Set<String>, playOn: Bool, now: Date) {
         guard var all = messages else { return }

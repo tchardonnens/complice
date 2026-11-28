@@ -552,6 +552,27 @@ final class AppModel {
 
     func isSending(_ message: ChatMessage) -> Bool { sendingIDs.contains(message.id) }
 
+    /// Reacts to a message, shown at once; the same emoji again takes it back, as in Signal.
+    func react(to message: ChatMessage, with emoji: String) async {
+        let previous = messages.first { $0.id == message.id }?.myReaction
+        let next = previous == emoji ? nil : emoji
+        setMyReaction(message.id, next)
+        do {
+            try await SecureChannel.react(to: message.id, with: next, replacing: previous)
+        } catch {
+            setMyReaction(message.id, previous)
+            fail("Your reaction wasn't sent", error, retry: { [weak self] in
+                guard let self, let current = self.messages.first(where: { $0.id == message.id }) else { return }
+                await self.react(to: current, with: emoji)
+            })
+        }
+    }
+
+    private func setMyReaction(_ id: String, _ emoji: String?) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.55)) { messages[i].myReaction = emoji }
+    }
+
     /// Whether my message can still be taken back: it hasn't reached their phone, as far as I know.
     func canUnsend(_ message: ChatMessage) -> Bool {
         message.from == me && message.deliveredAt == nil && !isSending(message)

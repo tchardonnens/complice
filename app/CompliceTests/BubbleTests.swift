@@ -39,3 +39,20 @@ final class ReplyTests: XCTestCase {
                      "a message from a phone without replies still reads")
     }
 }
+
+final class ReactionTests: XCTestCase {
+    func testEachOfUsHasOneReactionPerMessageAndCanTakeItBack() {
+        var state = Conversation()
+        state.addMessage(ChatMessage(id: "a", from: "Tom", text: "hi", at: Date(timeIntervalSince1970: 0)))
+        state.react("a", mine: true, "❤️")
+        state.react("a", mine: false, "😂")
+        XCTAssertEqual(state.messages?.first?.myReaction, "❤️")
+        XCTAssertEqual(state.messages?.first?.theirReaction, "😂")
+        state.react("a", mine: true, "👍")
+        XCTAssertEqual(state.messages?.first?.myReaction, "👍", "a new one replaces mine")
+        state.react("a", mine: false, nil)
+        XCTAssertNil(state.messages?.first?.theirReaction, "nil takes it back")
+        state.react("gone", mine: false, "❤️")
+        XCTAssertEqual(state.messages?.count, 1, "a reaction to a vanished message is dropped")
+    }
+}

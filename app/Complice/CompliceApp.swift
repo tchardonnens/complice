@@ -36,16 +36,40 @@ struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// Reopens on the last tab; `-tab 1` at launch opens Photos (for Simulator screenshots).
     @AppStorage("tab") private var tab = 0
+    @AppStorage("screenLock", store: sharedDefaults) private var screenLock = false
+    @AppStorage("lockAfter", store: sharedDefaults) private var lockAfter = 0.0
+    @State private var locked = sharedDefaults.bool(forKey: "screenLock")
+    @State private var leftAt: Date?
 
     var body: some View {
-        TabView(selection: $tab) {
-            MoodTab()
-                .tabItem { Label("Mood", image: "ph.heart") }
-                .tag(0)
-            PhotosTab()
-                .tabItem { Label("Chat", image: "ph.chat-circle") }
-                .badge(model.unopened)
-                .tag(1)
+        Group {
+            if locked {
+                LockScreen { locked = false }
+            } else {
+                TabView(selection: $tab) {
+                    MoodTab()
+                        .tabItem { Label("Mood", image: "ph.heart") }
+                        .tag(0)
+                    PhotosTab()
+                        .tabItem { Label("Chat", image: "ph.chat-circle") }
+                        .badge(model.unopened)
+                        .tag(1)
+                }
+            }
+        }
+        // Not in front (the app switcher, Control Center): nothing of the conversation shows.
+        .overlay { if !locked && scenePhase != .active { PrivacyCover() } }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                leftAt = .now
+                if screenLock && lockAfter == 0 { lock() }
+            case .active:
+                if screenLock, let leftAt, Date.now.timeIntervalSince(leftAt) >= lockAfter { lock() }
+                leftAt = nil
+            default:
+                break
+            }
         }
         .environment(model)
         // Live only while active: leaving the foreground cancels the task, which closes the socket.
@@ -67,6 +91,14 @@ struct MainView: View {
         } message: {
             Text(model.alert ?? "")
         }
+    }
+}
+
+extension MainView {
+    private func lock() {
+        model.showSettings = false
+        model.showSafetyNumber = false
+        locked = true
     }
 }
 

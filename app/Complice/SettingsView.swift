@@ -107,6 +107,8 @@ struct SettingsView: View {
     @AppStorage("code", store: sharedDefaults) private var code = ""
     @AppStorage("server", store: sharedDefaults) private var server = defaultServer
     @AppStorage("sendSound", store: sharedDefaults) private var sendSound = true
+    @AppStorage("screenLock", store: sharedDefaults) private var screenLock = false
+    @AppStorage("lockAfter", store: sharedDefaults) private var lockAfter = 0.0
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var confirmLeave = false
@@ -195,6 +197,26 @@ struct SettingsView: View {
                     Text("Notifications")
                 } footer: {
                     Text("Complice notifies you when your partner sends a photo.")
+                }
+
+                Section {
+                    Toggle("Screen Lock", isOn: $screenLock)
+                        .disabled(!canScreenLock && !screenLock)
+                    if screenLock {
+                        Picker("Lock After", selection: $lockAfter) {
+                            Text("Immediately").tag(0.0)
+                            Text("1 Minute").tag(60.0)
+                            Text("5 Minutes").tag(300.0)
+                            Text("15 Minutes").tag(900.0)
+                            Text("1 Hour").tag(3600.0)
+                        }
+                    }
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text(canScreenLock
+                        ? "Complice asks for Face ID or your passcode when it opens. The app switcher never shows the conversation."
+                        : "Set a passcode on this iPhone to use Screen Lock. The app switcher never shows the conversation.")
                 }
 
                 Section {
