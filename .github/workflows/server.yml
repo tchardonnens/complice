@@ -1,0 +1,94 @@
+# Push to main touching server/: test, build the image on the VPS, load it into k3s, and pin the
+# tag in k8s-cluster (apps/complice.yaml); Flux rolls it out. Runs on the self-hosted runner on the
+# VPS (label "vps"); server/tools/setup-vps-runner.sh sets that runner up.
+name: Server
+
+on:
+  push:
+    branches: [main]
+    paths: [server/**, .github/workflows/server.yml]
+  workflow_dispatch:
+
+concurrency:
+  group: server-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, vps]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/complice-server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Only the newest commit deploys, so a late re-run can't roll back a newer deploy.
+      - name: Still the tip of main?
+        id: tip
+        run: |
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::notice::main has moved on to ${tip:0:7}; not deploying ${GITHUB_SHA:0:7}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "TAG=sha-$(git log -1 --format=%h --abbrev=7 -- server)" >> "$GITHUB_ENV"
+
+      # Tests run in a Rust container, so the VPS needs nothing but Docker.
+      - name: Test
+        if: steps.tip.outputs.skip != 'true'
+        run: |
+          docker run --rm -v "$PWD/server:/src" -v complice-cargo:/usr/local/cargo/registry -w /src rust:1-trixie \
+            sh -c 'apt-get update -qq && apt-get install -y -qq cmake > /dev/null && cargo test --locked; s=$?; rm -rf target; exit $s'
+
+      - name: Build
+        if: steps.tip.outputs.skip != 'true'
+        run: docker build --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} -t "$IMAGE:$TAG" server
+
+      # The pod pulls IfNotPresent, so the image k3s already has is the one it runs.
+      - name: Load into k3s
+        if: steps.tip.outputs.skip != 'true'
+        run: docker save "$IMAGE:$TAG" | sudo /usr/local/bin/k3s ctr images import -
+
+      - uses: docker/login-action@v3
+        if: steps.tip.outputs.skip != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish to ghcr
+        if: steps.tip.outputs.skip != 'true'
+        run: docker push "$IMAGE:$TAG"
+
+      - uses: actions/checkout@v4
+        if: steps.tip.outputs.skip != 'true'
+        with:
+          repository: ${{ github.repository_owner }}/k8s-cluster
+          ssh-key: ${{ secrets.K8S_CLUSTER_DEPLOY_KEY }}  # write deploy key on k8s-cluster
+          path: k8s-cluster
+
+      - name: Pin the image in k8s-cluster
+        if: steps.tip.outputs.skip != 'true'
+        working-directory: k8s-cluster
+        run: |
+          f=apps/complice.yaml
+          grep -q "$IMAGE:sha-" "$f" || { echo "::error::$f has no $IMAGE:sha-... image to update"; exit 1; }
+          sed -i -E "s|($IMAGE):sha-[0-9a-f]+|\1:$TAG|" "$f"
+          if git diff --quiet; then echo "Already running $TAG" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "complice: deploy $TAG" -m "From ${{ github.repository }}@${{ github.sha }}"
+          for i in 1 2 3 4 5; do
+            git push && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 3)); git pull --rebase
+          done
+          echo "Deploying $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Tidy up
+        if: always()
+        run: docker image prune -f --filter "until=168h" > /dev/null || true

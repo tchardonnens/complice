@@ -31,72 +31,30 @@ couple set up, set `SIGNUPS=open` until their first phone has joined, then close
 
 Production runs on k3s at https://complice.thomascdnns.com, behind Cloudflare, with Flux.
 
-Every push to `main` that touches `server/` runs `.github/workflows/server-image.yml`: it runs the tests,
-builds the amd64 image and pushes `ghcr.io/tchardonnens/complice-server:main-<sha>-<timestamp>` (and
-`sha-<sha>`). Flux's image automation on the VPS sees the new tag, writes it into
-`k8s-cluster/apps/complice.yaml` and rolls it out. A run can also be started by hand from the Actions tab.
+Every push to `main` that touches `server/` runs `.github/workflows/server.yml` on a GitHub Actions runner
+on the VPS itself: it runs the tests, builds the image, loads it into k3s, pushes it to ghcr, and pins the
+new `sha-…` tag in `k8s-cluster/apps/complice.yaml`. Flux rolls it out a minute or two later. A deploy can
+also be started by hand from the repo's Actions tab (Server › Run workflow).
 
-### One-time setup on the VPS
+### One-time setup
 
-1. Install Flux's image controllers (once per cluster): rerun bootstrap with
-   `--components-extra=image-reflector-controller,image-automation-controller` and
-   `--read-write-key` so Flux can commit to `k8s-cluster`.
-2. Let the cluster pull the private image. Create a GitHub token (classic) with only `read:packages`, then:
+1. Runner: on github.com/tchardonnens/complice › Settings › Actions › Runners › New self-hosted runner,
+   copy the token (the value after `--token`). Then, from this repo on the Mac:
 
    ```sh
-   kubectl -n complice create secret docker-registry ghcr \
-     --docker-server=ghcr.io --docker-username=tchardonnens --docker-password=<token>
+   scp server/tools/setup-vps-runner.sh vps:
+   ssh -t vps sudo bash setup-vps-runner.sh <token>
    ```
 
-   and add `imagePullSecrets: [{name: ghcr}]` to the Deployment's pod spec.
-3. Mark the image line in `k8s-cluster/apps/complice.yaml` so Flux knows what to update:
+   It installs Docker if needed, creates a `github-runner` user that may run only
+   `k3s ctr images import` as root, and starts the runner as a service with the label `vps`.
+2. Access to `k8s-cluster`: make a key with `ssh-keygen -t ed25519 -N "" -f complice-deploy`, add
+   `complice-deploy.pub` to k8s-cluster › Settings › Deploy keys with write access, and add the private
+   key `complice-deploy` to complice › Settings › Secrets and variables › Actions as `K8S_CLUSTER_DEPLOY_KEY`.
+3. The image line in `k8s-cluster/apps/complice.yaml` must read
+   `ghcr.io/tchardonnens/complice-server:sha-<hash>`, with `imagePullPolicy: IfNotPresent`.
 
-   ```yaml
-   image: ghcr.io/tchardonnens/complice-server:sha-xxxxxxx # {"$imagepolicy": "flux-system:complice-server"}
-   ```
-
-4. Add these to `k8s-cluster` (for example `apps/complice-image.yaml`) and push:
-
-   ```yaml
-   apiVersion: image.toolkit.fluxcd.io/v1
-   kind: ImageRepository
-   metadata: {name: complice-server, namespace: flux-system}
-   spec:
-     image: ghcr.io/tchardonnens/complice-server
-     interval: 1m
-     secretRef: {name: ghcr}   # the same secret, created in flux-system too
-   ---
-   apiVersion: image.toolkit.fluxcd.io/v1
-   kind: ImagePolicy
-   metadata: {name: complice-server, namespace: flux-system}
-   spec:
-     imageRepositoryRef: {name: complice-server}
-     filterTags:
-       pattern: '^main-[a-f0-9]+-(?P<ts>[0-9]+)$'
-       extract: '$ts'
-     policy:
-       numerical: {order: asc}
-   ---
-   apiVersion: image.toolkit.fluxcd.io/v1
-   kind: ImageUpdateAutomation
-   metadata: {name: k8s-cluster, namespace: flux-system}
-   spec:
-     interval: 5m
-     sourceRef: {kind: GitRepository, name: flux-system}
-     git:
-       checkout: {ref: {branch: main}}
-       commit:
-         author: {name: fluxbot, email: fluxbot@users.noreply.github.com}
-         messageTemplate: 'complice-server: {{range .Changed.Changes}}{{.NewValue}} {{end}}'
-       push: {branch: main}
-     update: {path: ./apps, strategy: Setters}
-   ```
-
-   Older Flux versions use `v1beta2` for these three kinds; `flux version` says which you have.
-
-`flux get images all` shows the newest tag Flux found and what it last wrote.
-
-### By hand, without GitHub
+### By hand
 
 ```sh
 T=sha-$(git log -1 --format=%h -- .)
@@ -104,7 +62,6 @@ docker buildx build --platform linux/amd64 --load -t ghcr.io/tchardonnens/compli
 docker save ghcr.io/tchardonnens/complice-server:$T | ssh vps sudo k3s ctr images import -
 ```
 
-Then pin that tag in `k8s-cluster/apps/complice.yaml`. Image automation would replace it with the newest
-`main-` tag on its next run, so suspend it first: `flux suspend image update k8s-cluster`.
+Then pin that tag in `k8s-cluster/apps/complice.yaml`.
 
 In the cluster the APNs key comes from OpenBao (`secret/apps/complice-apns`) through an ExternalSecret.
