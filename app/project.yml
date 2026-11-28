@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.62" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.63" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic

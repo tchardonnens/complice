@@ -365,7 +365,9 @@ final class AppModel {
     }
 
     var me: String { sharedDefaults.string(forKey: "name") ?? "" }
-    var partnerName: String { partner?.from ?? thread.first { $0.from != me }?.from ?? "your partner" }
+    var partnerName: String { partnerKnown ?? "your partner" }
+    /// The partner's name, once they've sent something.
+    var partnerKnown: String? { partner?.from ?? thread.first { $0.from != me }?.from }
     var playOn: Bool { play.state == "on" }
     /// Photos from the partner not opened yet: the tab badge.
     var unopened: Int { thread.filter { $0.from != me && $0.openedAt == nil }.count }

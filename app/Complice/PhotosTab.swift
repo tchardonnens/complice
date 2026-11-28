@@ -196,7 +196,13 @@ struct PhotosTab: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { SettingsButton() }
-                ToolbarItem(placement: .principal) { PlayMoodTitle().animation(AppModel.motion, value: model.playOn) }
+                ToolbarItem(placement: .principal) {
+                    ZStack {
+                        if !model.playOn, let partner = model.partnerKnown { Text(partner).font(.headline) }
+                        PlayMoodTitle()
+                    }
+                    .animation(AppModel.motion, value: model.playOn)
+                }
                 ToolbarItem(placement: .topBarTrailing) { PlayMoodMenu() }
             }
             .safeAreaInset(edge: .top, spacing: 0) { PlayInviteBanner() }
@@ -256,15 +262,22 @@ struct PhotosTab: View {
     }
 
     private var composer: some View {
-        HStack(spacing: 10) {
-            Button { showLibrary = true } label: {
-                Image("ph.image").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
+        // As in Messages: ＋ on the left for photos; inside the field, Camera until there's text, then Send.
+        HStack(alignment: .bottom, spacing: 10) {
+            Menu {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button { showCamera = true } label: { Label("Camera", image: "ph.camera") }
+                }
+                Button { showLibrary = true } label: { Label("Photo Library", image: "ph.image") }
+            } label: {
+                Image("ph.plus").resizable().frame(width: 22, height: 22).frame(width: 44, height: 44).glass(.circle)
             }
-            .accessibilityLabel("Choose from Library")
+            .accessibilityLabel("Send a Photo")
             TextField("Message", text: $draft, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($typing)
-                .padding(.horizontal, 14)
+                .padding(.leading, 14)
+                .padding(.trailing, 44) // room for the button inside the field
                 .padding(.vertical, 9)
                 .frame(minHeight: 44)
                 .glass(.rect(cornerRadius: 22, style: .continuous))
@@ -277,28 +290,33 @@ struct PhotosTab: View {
                             .onAppear { Task { @MainActor in land() } } // next turn: after this frame is laid out
                     }
                 }
-            if !trimmedDraft.isEmpty {
-                Button { send() } label: {
-                    Image("ph.paper-plane-tilt").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
-                }
-                .accessibilityLabel("Send")
-                // While catching up only Send waits: disabling the field would drop the keyboard.
-                .disabled(model.catchingUp != nil)
-                .opacity(model.catchingUp != nil ? 0.5 : 1)
-                .transition(.scale(scale: 0.1).combined(with: .opacity))
-            } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button { showCamera = true } label: {
-                    Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
-                }
-                .accessibilityLabel("Take Photo")
-                .transition(.scale(scale: 0.1).combined(with: .opacity))
-            }
+                .overlay(alignment: .bottomTrailing) { fieldButton }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         // Signal's swap of Send and Camera: they grow from a tenth of their size on a lively spring.
         .animation(reduceMotion ? AppModel.motion : .spring(response: 0.25, dampingFraction: 0.645), value: trimmedDraft.isEmpty)
         .onChange(of: draft) { _, text in model.typed(text) }
+    }
+
+    @ViewBuilder private var fieldButton: some View {
+        if !trimmedDraft.isEmpty {
+            Button { send() } label: {
+                Image("ph.arrow-circle-up-fill").resizable().frame(width: 32, height: 32).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Send")
+            // While catching up only Send waits: disabling the field would drop the keyboard.
+            .disabled(model.catchingUp != nil)
+            .opacity(model.catchingUp != nil ? 0.5 : 1)
+            .transition(.scale(scale: 0.1).combined(with: .opacity))
+        } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            Button { showCamera = true } label: {
+                Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Take Photo")
+            .transition(.scale(scale: 0.1).combined(with: .opacity))
+        }
     }
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
