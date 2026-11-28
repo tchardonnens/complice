@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.65" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.66" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -27,6 +27,7 @@ targets:
     dependencies:
       - target: CompliceWidget
       - target: CompliceShare
+      - target: CompliceNotify
       - package: LibSignalClient
       - package: LibSignalFfi
     entitlements:
@@ -105,6 +106,30 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.share
+  # Decrypts what a push announces, so the sender sees Delivered without this phone opening Complice.
+  CompliceNotify:
+    type: app-extension
+    platform: iOS
+    sources: [CompliceNotify, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfi
+    entitlements:
+      path: CompliceNotify/CompliceNotify.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.tchardonnens.complice]
+    info:
+      path: CompliceNotify/Info.plist
+      properties:
+        CFBundleDisplayName: Complice
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.notify
   # Both people end to end against a real server: COMPLICE_TEST_SERVER=http://127.0.0.1:PORT
   CompliceTests:
     type: bundle.unit-test

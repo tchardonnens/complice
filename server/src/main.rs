@@ -866,7 +866,8 @@ impl App {
             .header("apns-topic", &self.apns_topic)
             .header("apns-push-type", "alert")
             .header("apns-priority", "10")
-            .json(&json!({ "aps": { "alert": { "title": "Complice", "body": body }, "sound": "default" } }))
+            // mutable-content wakes the app's notification extension, which fetches and confirms delivery.
+            .json(&json!({ "aps": { "alert": { "title": "Complice", "body": body }, "sound": "default", "mutable-content": 1 } }))
             .send()
             .await?;
         match res.status().as_u16() {

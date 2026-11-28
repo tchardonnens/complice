@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.66", date: "2026-11-28", notes: ["Your messages show Delivered as soon as your partner's phone gets the notification, even if they don't open Complice. Their phone decrypts it in the background; the notification still shows no message text.", "Server: notifications wake the app's notification extension."]),
     Release(version: "0.0.65", date: "2026-11-28", notes: ["A message your partner hasn't picked up yet says Sent, not \"Not delivered yet\": it's safe on the server until their phone comes for it. If one seems lost, touch and hold it and choose Send Again."]),
     Release(version: "0.0.64", date: "2026-11-28", notes: ["Play Mood looks cleaner: no more pink wash over the chat; \"Play Mood\" shows under your partner's name, and the buttons turn pink."]),
     Release(version: "0.0.63", date: "2026-11-28", notes: ["Chat looks more like Messages: your partner's name at the top, one ＋ button for Camera or Photo Library, and Camera and Send inside the message field."]),
