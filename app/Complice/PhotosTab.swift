@@ -25,6 +25,9 @@ struct PhotosTab: View {
     @FocusState private var typing: Bool
     /// Where the conversation ends and the composer begins, in the scroll view's space.
     @State private var conversationBottom = CGFloat.infinity
+    /// How far up the conversation is scrolled. As in Signal, what arrives scrolls into view only
+    /// when you're at the bottom; scrolled up, a button takes you down and counts what's new.
+    @State private var scrolled = ScrollSpot()
 
     /// Photos come from the server, messages from this phone; both show in one timeline.
     enum Entry: Identifiable {
@@ -43,6 +46,11 @@ struct PhotosTab: View {
             case .photo(let photo): photo.at
             case .message(let message): message.at
             }
+        }
+
+        var message: ChatMessage? {
+            if case .message(let message) = self { return message }
+            return nil
         }
     }
 
@@ -99,7 +107,11 @@ struct PhotosTab: View {
                                     .id(entry.id)
                                     .transition(tileTransition(mine: photo.from == model.me))
                             case .message(let message):
-                                MessageBubble(message: message, mine: message.from == model.me, showStatus: message.id == lastMine, sendSpace: sendSpace)
+                                let next = index + 1 < entries.count ? entries[index + 1] : nil
+                                let joinsPrevious: Bool = previous?.message.map { clusters($0, message) } ?? false
+                                let joinsNext: Bool = next?.message.map { clusters(message, $0) } ?? false
+                                MessageBubble(message: message, mine: message.from == model.me, showStatus: message.id == lastMine,
+                                              first: !joinsPrevious, last: !joinsNext, sendSpace: sendSpace)
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
                                     .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
@@ -124,9 +136,19 @@ struct PhotosTab: View {
                 .simultaneousGesture(SpatialTapGesture().onEnded { tap in
                     if typing, tap.location.y < conversationBottom { typing = false }
                 })
-                // initial: also when the first load arrives, so the newest photo is in view.
+                .onScrollSpotChange { scrolled = $0 }
+                .overlay(alignment: .bottomTrailing) {
+                    ZStack {
+                        if showJump {
+                            jumpToNewest { if let lastID { withAnimation(AppModel.motion) { proxy.scrollTo(lastID, anchor: .bottom) } } }
+                        }
+                    }
+                    .animation(AppModel.motion, value: showJump)
+                }
+                // initial: also when the first load arrives, so the newest photo is in view. Scrolled
+                // up to read, only what I send takes me down.
                 .onChange(of: lastID, initial: true) { _, last in
-                    guard let last else { return }
+                    guard let last, scrolled.nearBottom || lastIsMine else { return }
                     withAnimation(AppModel.motion) { proxy.scrollTo(last, anchor: .bottom) }
                 }
             }
@@ -190,6 +212,44 @@ struct PhotosTab: View {
 
     private var lastID: AnyHashable? {
         model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
+    }
+
+    private var lastIsMine: Bool {
+        guard model.uploads.isEmpty else { return true }
+        switch entries.last {
+        case .photo(let photo): return photo.from == model.me
+        case .message(let message): return message.from == model.me
+        case nil: return false
+        }
+    }
+
+    /// Their messages that haven't been on screen yet.
+    private var unread: Int { model.messages.filter { $0.from != model.me && $0.seenAt == nil }.count }
+
+    private var showJump: Bool { scrolled.pageUp || (!scrolled.nearBottom && unread > 0) }
+
+    /// Bottom right, over the conversation: back to the newest, with how many of theirs are new.
+    private func jumpToNewest(_ jump: @escaping () -> Void) -> some View {
+        Button(action: jump) {
+            Image("ph.arrow-down").resizable().frame(width: 20, height: 20).frame(width: 40, height: 40).glass(.circle)
+        }
+        .overlay(alignment: .top) {
+            if unread > 0 {
+                Text(unread, format: .number)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color(.systemBackground))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary, in: .capsule)
+                    .offset(y: -10)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .accessibilityLabel(unread > 0 ? "\(unread) new, go to the newest" : "Go to the newest")
+        .padding(.trailing, 14)
+        .padding(.bottom, 10)
+        .transition(.scale(scale: 0.6).combined(with: .opacity))
+        .animation(AppModel.motion, value: unread)
     }
 
     /// Tiles slide in from the bottom and dissolve when they vanish. An upload tile `vanishes: false`:
@@ -327,7 +387,31 @@ extension AnyTransition {
     }
 }
 
+/// Where the conversation is scrolled to, relative to its newest end.
+private struct ScrollSpot: Equatable {
+    /// At the bottom, or close enough that what arrives should scroll into view.
+    var nearBottom = true
+    /// Scrolled up by more than a screen: the way down is worth a button.
+    var pageUp = false
+}
+
 private extension View {
+    /// Follows the scroll position on iOS 18 and later. On iOS 17 the conversation behaves as if
+    /// always at the bottom, as it did before.
+    @ViewBuilder func onScrollSpotChange(_ action: @escaping (ScrollSpot) -> Void) -> some View {
+        if #available(iOS 18, *) {
+            onScrollGeometryChange(for: ScrollSpot.self) { geometry in
+                let below = geometry.contentSize.height + geometry.contentInsets.bottom
+                    - geometry.containerSize.height - geometry.contentOffset.y
+                return ScrollSpot(nearBottom: below < 80, pageUp: below > geometry.containerSize.height)
+            } action: { _, spot in
+                action(spot)
+            }
+        } else {
+            self
+        }
+    }
+
     /// Liquid Glass on iOS 26, frosted material on earlier versions.
     @ViewBuilder func glass(_ shape: some Shape) -> some View {
         if #available(iOS 26, *) {
@@ -340,29 +424,41 @@ private extension View {
 
 /// A text message: mine filled black (white in dark mode), theirs light gray, like the photo squares.
 /// In Play Mood, mine take its color and theirs a tint of it, or frosted glass over a photo.
+/// As in Signal, messages from one person a few minutes apart form a group: close together, the
+/// corners between them tucked in, and the time once under the last of them.
 private struct MessageBubble: View {
     @Environment(AppModel.self) private var model
     let message: ChatMessage
     let mine: Bool
     /// My newest message says how far it got; an older one only if it may not have arrived.
     let showStatus: Bool
+    /// First and last of its group.
+    let first: Bool
+    let last: Bool
     /// Shared with the message field, so a message I send flies from there to here.
     let sendSpace: Namespace.ID
 
     var body: some View {
         HStack {
             if mine { Spacer(minLength: 60) }
-            VStack(alignment: .trailing, spacing: 3) {
+            VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
                 bubble
-                if mine { MessageStatus(message: message, always: showStatus) }
+                MessageFooter(message: message, mine: mine, showTime: last, showStatus: showStatus)
             }
             if !mine { Spacer(minLength: 60) }
         }
-        .padding(.top, 6)
+        .padding(.top, first ? 10 : 2)
+        .animation(AppModel.motion, value: last)
+    }
+
+    /// Seen, it's on its way out: a ring beside it runs down to when it vanishes.
+    private var vanishing: Date? {
+        guard let seenAt = message.seenAt, !(message.play && model.playOn) else { return nil }
+        return seenAt
     }
 
     private var bubble: some View {
-        BubbleText(text: message.text, mine: mine)
+        BubbleText(text: message.text, mine: mine, first: first, last: last)
             .matchedGeometryEffect(id: message.id, in: sendSpace, properties: .position)
             .contextMenu {
                 Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
@@ -371,36 +467,81 @@ private struct MessageBubble: View {
                 }
                 Text(message.at, format: .dateTime.hour().minute())
             }
+            .overlay(alignment: mine ? .bottomLeading : .bottomTrailing) {
+                if let vanishing {
+                    VanishTimer(seenAt: vanishing)
+                        .offset(x: mine ? -20 : 20, y: -4)
+                        .transition(.opacity)
+                }
+            }
+            .animation(AppModel.motion, value: vanishing)
             .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))")
     }
 }
 
-/// Under my message: Sending…, Sent, Delivered or Seen, each confirmed by their phone, not the
-/// server. Still unconfirmed after a minute, it says so and offers to send it again.
-private struct MessageStatus: View {
-    @Environment(AppModel.self) private var model
-    let message: ChatMessage
-    let always: Bool
+/// A small ring that empties over the 30 seconds a seen message has left, like Signal's timer.
+private struct VanishTimer: View {
+    let seenAt: Date
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            let late = isLate(at: context.date)
-            if always || late || queued {
-                HStack(spacing: 6) {
-                    Text(late ? "Not delivered yet" : label)
-                    if late {
-                        Button("Resend") { Task { await model.resend(message) } }
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.trailing, 6)
-                .transition(.opacity)
+        // Once a second is enough for a 30 s countdown, and costs far less than every frame.
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = max(0, 1 - context.date.timeIntervalSince(seenAt) / vanishAfter)
+            ZStack {
+                Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1.5)
+                Circle()
+                    .trim(from: 0, to: left)
+                    .stroke(Color.secondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 1), value: left)
             }
+            .frame(width: 12, height: 12)
         }
-        .animation(AppModel.motion, value: label)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Under a message: the time, once for its group, and under mine how far it got: Sending…, Sent,
+/// Delivered or Seen, each confirmed by their phone, not the server. Still unconfirmed after a
+/// minute, it says so and offers to send it again.
+private struct MessageFooter: View {
+    @Environment(AppModel.self) private var model
+    let message: ChatMessage
+    let mine: Bool
+    let showTime: Bool
+    let showStatus: Bool
+
+    var body: some View {
+        if mine {
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                line(late: isLate(at: context.date))
+            }
+            .animation(AppModel.motion, value: label)
+        } else {
+            line(late: false)
+        }
+    }
+
+    @ViewBuilder private func line(late: Bool) -> some View {
+        let status = mine && (showStatus || late || queued)
+        if showTime || status {
+            HStack(spacing: 4) {
+                if showTime { Text(message.at, format: .dateTime.hour().minute()) }
+                if showTime && status { Text(verbatim: "·") }
+                if status { Text(late ? "Not delivered yet" : label) }
+                if late {
+                    Button("Resend") { Task { await model.resend(message) } }
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                        .padding(.leading, 2)
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .transition(.opacity)
+            .accessibilityElement(children: .combine)
+        }
     }
 
     private var receipts: Bool { model.security?.partnerSendsReceipts == true }
@@ -420,30 +561,50 @@ private struct MessageStatus: View {
     }
 }
 
-/// The bubble itself, also drawn over the message field while a message I send takes off.
+/// The bubble itself, also drawn over the message field while a message I send takes off. One to
+/// five emoji alone show large, with no bubble, as in Signal.
 private struct BubbleText: View {
     @Environment(\.playMood) private var playMood
     @Environment(\.overPhoto) private var overPhoto
+    @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     let text: String
     let mine: Bool
+    var first = true
+    var last = true
 
     var body: some View {
-        Text(text)
-            .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background {
-                if overPhoto && !mine {
-                    shape.fill(.regularMaterial)
-                } else {
-                    shape.fill(fill)
+        if let count = jumboEmojiCount(text) {
+            Text(text)
+                .font(.system(size: bodySize * CGFloat(jumboEmojiScale(count))))
+                .padding(.horizontal, 2)
+        } else {
+            Text(text)
+                .foregroundStyle(mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background {
+                    if overPhoto && !mine {
+                        shape.fill(.regularMaterial)
+                    } else {
+                        shape.fill(fill)
+                    }
                 }
-            }
-            .animation(AppModel.motion, value: playMood)
-            .animation(AppModel.motion, value: overPhoto)
+                .animation(AppModel.motion, value: playMood)
+                .animation(AppModel.motion, value: overPhoto)
+        }
     }
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20, style: .continuous) }
+    /// Round, except the corners on my side that touch the next or previous message of the group.
+    private var shape: UnevenRoundedRectangle {
+        let wide: CGFloat = 20, tucked: CGFloat = 5
+        return UnevenRoundedRectangle(
+            topLeadingRadius: !mine && !first ? tucked : wide,
+            bottomLeadingRadius: !mine && !last ? tucked : wide,
+            bottomTrailingRadius: mine && !last ? tucked : wide,
+            topTrailingRadius: mine && !first ? tucked : wide,
+            style: .continuous
+        )
+    }
 
     private var fill: Color {
         switch (mine, playMood) {

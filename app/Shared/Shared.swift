@@ -139,10 +139,35 @@ func moodLabel(_ emoji: String) -> String {
 /// The last emoji typed in `text`, or "" if there is none. Plain digits and # count as emoji in
 /// Unicode, so a single scalar must render as emoji by default; ❤️ and 👍🏽 carry a second scalar.
 func lastEmoji(_ text: String) -> String {
-    text.last { char in
-        char.unicodeScalars.contains { $0.properties.isEmojiPresentation }
-            || (char.unicodeScalars.count > 1 && char.unicodeScalars.first?.properties.isEmoji == true)
-    }.map(String.init) ?? ""
+    text.last(where: isEmoji).map(String.init) ?? ""
+}
+
+private func isEmoji(_ char: Character) -> Bool {
+    char.unicodeScalars.contains { $0.properties.isEmojiPresentation }
+        || (char.unicodeScalars.count > 1 && char.unicodeScalars.first?.properties.isEmoji == true)
+}
+
+/// A message of one to five emoji and nothing else shows large, without a bubble, as in Signal:
+/// how many there are, or nil for any other message.
+func jumboEmojiCount(_ text: String) -> Int? {
+    let chars = text.filter { !$0.isWhitespace }
+    guard (1...5).contains(chars.count), chars.allSatisfy(isEmoji) else { return nil }
+    return chars.count
+}
+
+/// How much larger than body text a jumbo emoji message is drawn, by count (Signal's scale).
+func jumboEmojiScale(_ count: Int) -> Double {
+    [3.5, 3.0, 2.75, 2.5, 2.25][min(max(count, 1), 5) - 1]
+}
+
+/// Messages from the same person less than this far apart, on the same day, read as one group:
+/// close together, with the corners between them tucked in. Signal's rule.
+let clusterWindow: TimeInterval = 3 * 60
+
+func clusters(_ earlier: ChatMessage, _ later: ChatMessage, calendar: Calendar = .current) -> Bool {
+    earlier.from == later.from
+        && abs(later.at.timeIntervalSince(earlier.at)) < clusterWindow
+        && calendar.isDate(earlier.at, inSameDayAs: later.at)
 }
 
 enum API {
