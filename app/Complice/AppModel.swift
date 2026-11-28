@@ -16,6 +16,15 @@ final class AppModel {
     var thread: [PhotoInfo] = []
     /// Text messages both ways, oldest first, kept on this phone only.
     var messages: [ChatMessage] = []
+    /// The partner is writing, as their open app says over the live connection. It lapses after
+    /// 15 s without word from them, and goes as soon as their message arrives. As in Signal.
+    var partnerTyping = false
+    @ObservationIgnored private var typingLapse: Task<Void, Never>?
+    /// The live connection to the server while the app is open; typing goes over it.
+    @ObservationIgnored private var socket: URLSessionWebSocketTask?
+    /// When "typing" last went to the partner; nil once "stopped" has.
+    @ObservationIgnored private var typingSaidAt: Date?
+    @ObservationIgnored private var typingPause: Task<Void, Never>?
     var play = PlayState()
     /// Can't reach the server: meanwhile look for the partner's phone nearby for a while; found, the
     /// banner offers it. Looking again takes a Retry or reopening the app, not the automatic retries.
@@ -290,25 +299,69 @@ final class AppModel {
         while !Task.isCancelled {
             if let socket = try? URLSession.shared.webSocketTask(with: API.eventsRequest()) {
                 socket.resume()
+                self.socket = socket
                 await refresh() // catch up on anything missed while disconnected
                 do {
                     while !Task.isCancelled {
                         // receive() ignores task cancellation; cancelling the socket ends it.
-                        _ = try await withTaskCancellationHandler {
+                        let frame = try await withTaskCancellationHandler {
                             try await socket.receive()
                         } onCancel: {
                             socket.cancel(with: .goingAway, reason: nil)
                         }
                         backoff = 1
-                        await refresh()
+                        switch frame {
+                        case .string("typing"): heard(typing: true)
+                        case .string("stopped"): heard(typing: false)
+                        default: await refresh()
+                        }
                     }
                 } catch {
                     socket.cancel(with: .goingAway, reason: nil)
                 }
+                self.socket = nil
+                typingSaidAt = nil
+                heard(typing: false)
             }
             try? await Task.sleep(for: .seconds(backoff))
             backoff = min(backoff * 2, 30)
         }
+    }
+
+    private func heard(typing: Bool) {
+        typingLapse?.cancel()
+        if partnerTyping != typing { withAnimation(Self.motion) { partnerTyping = typing } }
+        guard typing else { return }
+        typingLapse = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self, self.partnerTyping else { return }
+            withAnimation(Self.motion) { self.partnerTyping = false }
+        }
+    }
+
+    /// The message field changed. Signal's rhythm: "typing" at the first keystroke and again every
+    /// 10 s while it goes on, "stopped" 3 s after the last one, or as soon as the field is empty
+    /// (sent or cleared). Only that it's happening goes to the server, never what's typed.
+    func typed(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return stoppedTyping() }
+        if typingSaidAt.map({ Date.now.timeIntervalSince($0) >= 10 }) ?? true {
+            typingSaidAt = .now
+            socket?.send(.string("typing")) { _ in }
+        }
+        typingPause?.cancel()
+        typingPause = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.stoppedTyping()
+        }
+    }
+
+    func stoppedTyping() {
+        typingPause?.cancel()
+        typingPause = nil
+        guard typingSaidAt != nil else { return }
+        typingSaidAt = nil
+        socket?.send(.string("stopped")) { _ in }
     }
 
     var me: String { sharedDefaults.string(forKey: "name") ?? "" }
@@ -552,7 +605,13 @@ final class AppModel {
         if next.map(\.id) == messages.map(\.id) {
             messages = next
         } else {
-            withAnimation(animation) { messages = next }
+            let shownIDs = Set(messages.map(\.id))
+            let theirsArrived = next.contains { $0.from != me && !shownIDs.contains($0.id) }
+            if theirsArrived { typingLapse?.cancel() }
+            withAnimation(animation) {
+                messages = next
+                if theirsArrived { partnerTyping = false } // their message takes the dots' place
+            }
         }
     }
 

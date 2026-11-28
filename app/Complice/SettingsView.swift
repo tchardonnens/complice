@@ -106,6 +106,7 @@ struct SettingsView: View {
     @AppStorage("name", store: sharedDefaults) private var name = ""
     @AppStorage("code", store: sharedDefaults) private var code = ""
     @AppStorage("server", store: sharedDefaults) private var server = defaultServer
+    @AppStorage("sendSound", store: sharedDefaults) private var sendSound = true
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var confirmLeave = false
@@ -194,6 +195,12 @@ struct SettingsView: View {
                     Text("Notifications")
                 } footer: {
                     Text("Complice notifies you when your partner sends a photo.")
+                }
+
+                Section {
+                    Toggle("Sound When Sending", isOn: $sendSound)
+                } footer: {
+                    Text("A quiet sound as a message leaves. The silent switch mutes it.")
                 }
 
                 Section {

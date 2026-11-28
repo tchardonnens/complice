@@ -1,3 +1,4 @@
+import AudioToolbox
 import PhotosUI
 import SwiftUI
 
@@ -36,6 +37,7 @@ struct PhotosTab: View {
     @State private var info: ChatMessage?
     /// The original a quote was tapped for, pulsing once the conversation has scrolled to it.
     @State private var highlighted: String?
+    @AppStorage("sendSound", store: sharedDefaults) private var sendSound = true
 
     /// Photos come from the server, messages from this phone; both show in one timeline.
     enum Entry: Identifiable {
@@ -134,6 +136,11 @@ struct PhotosTab: View {
                                 .id(upload.id)
                                 .transition(tileTransition(mine: true, vanishes: false))
                         }
+                        if model.partnerTyping {
+                            TypingBubble()
+                                .id("typing")
+                                .transition(tileTransition(mine: false, vanishes: false))
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -231,7 +238,8 @@ struct PhotosTab: View {
     }
 
     private var lastID: AnyHashable? {
-        model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
+        if model.partnerTyping { return AnyHashable("typing") }
+        return model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
     }
 
     private var lastIsMine: Bool {
@@ -313,17 +321,20 @@ struct PhotosTab: View {
                 // While catching up only Send waits: disabling the field would drop the keyboard.
                 .disabled(model.catchingUp != nil)
                 .opacity(model.catchingUp != nil ? 0.5 : 1)
-                .transition(.scale.combined(with: .opacity))
+                .transition(.scale(scale: 0.1).combined(with: .opacity))
             } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { showCamera = true } label: {
                     Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44).glass(.circle)
                 }
                 .accessibilityLabel("Take Photo")
+                .transition(.scale(scale: 0.1).combined(with: .opacity))
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .animation(AppModel.motion, value: trimmedDraft.isEmpty)
+        // Signal's swap of Send and Camera: they grow from a tenth of their size on a lively spring.
+        .animation(reduceMotion ? AppModel.motion : .spring(response: 0.25, dampingFraction: 0.645), value: trimmedDraft.isEmpty)
+        .onChange(of: draft) { _, text in model.typed(text) }
     }
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -335,6 +346,8 @@ struct PhotosTab: View {
     private func send() {
         let text = trimmedDraft
         guard !text.isEmpty, flying == nil, model.catchingUp == nil else { return }
+        // A quiet sound as it leaves, as in Signal; the silent switch mutes it. Off in Settings.
+        if sendSound { AudioServicesPlaySystemSound(1004) }
         if reduceMotion {
             let pending = withAnimation(AppModel.motion) {
                 draft = ""
@@ -913,6 +926,46 @@ private struct MessageInfo: View {
     }
 }
 
+/// Their side, while they write: three dots that swell and brighten one after the other, Signal's
+/// rhythm (a 1.5 s cycle, 0.15 s apart). Still dots with Reduce Motion.
+private struct TypingBubble: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.playMood) private var playMood
+    @Environment(\.overPhoto) private var overPhoto
+
+    var body: some View {
+        HStack {
+            TimelineView(.animation(paused: reduceMotion)) { context in
+                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5)
+                HStack(spacing: 4) {
+                    ForEach(0..<3, id: \.self) { dot in
+                        let swell = reduceMotion ? 0.5 : max(0, 1 - abs(phase - (0.3 + 0.15 * Double(dot))) / 0.3)
+                        Circle()
+                            .fill(Color.secondary)
+                            .frame(width: 8, height: 8)
+                            .scaleEffect(0.75 + 0.25 * swell)
+                            .opacity(0.4 + 0.6 * swell)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background {
+                if overPhoto {
+                    Capsule().fill(.regularMaterial)
+                } else {
+                    Capsule().fill(playMood ? Color.play.opacity(0.14) : Color(.secondarySystemBackground))
+                }
+            }
+            Spacer(minLength: 60)
+        }
+        .padding(.top, 10)
+        .accessibilityElement()
+        .accessibilityLabel("\(model.partnerName) is typing")
+    }
+}
+
 /// Centered system notices between messages, like a chat app's service messages.
 private struct ServiceNotice<Content: View>: View {
     @ViewBuilder let content: Content
@@ -1302,16 +1355,28 @@ private struct ViewOnce: View {
     let replayable: Bool
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var opened = Date.now
     /// Set when time is up, so the photo dissolves before the viewer closes.
     @State private var vanished = false
+    /// Pinch or double-tap to look closer, as in Signal's viewer; drag to move around then.
+    @State private var zoom: CGFloat = 1
+    @State private var pinch: CGFloat = 1
+    @State private var shift = CGSize.zero
+    @State private var drag = CGSize.zero
+
+    private var scale: CGFloat { min(max(zoom * pinch, 1), 5) }
+    /// Not zoomed in, a drag down closes the viewer: the photo follows and the black thins out.
+    private var pullDown: CGFloat { zoom > 1 ? 0 : max(0, drag.height) }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black.opacity(1 - min(pullDown / 400, 0.6)).ignoresSafeArea()
             if let image {
                 CaptureProof(image: image)
                     .ignoresSafeArea()
+                    .scaleEffect(scale * (1 - min(pullDown / 2000, 0.15)))
+                    .offset(zoom > 1 ? CGSize(width: shift.width + drag.width, height: shift.height + drag.height) : CGSize(width: 0, height: pullDown))
                     .modifier(Vanish(progress: vanished ? 1 : 0, anchor: .center, motion: !reduceMotion))
                     .accessibilityLabel("Photo from \(from)")
                     .transition(.opacity)
@@ -1351,9 +1416,40 @@ private struct ViewOnce: View {
                 .padding()
         }
         .contentShape(.rect)
+        .gesture(MagnifyGesture()
+            .onChanged { pinch = $0.magnification }
+            .onEnded { value in
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                    zoom = min(max(zoom * value.magnification, 1), 5)
+                    pinch = 1
+                    if zoom == 1 { shift = .zero }
+                }
+            }
+            .simultaneously(with: DragGesture()
+                .onChanged { drag = $0.translation }
+                .onEnded { value in
+                    if zoom > 1 {
+                        shift.width += value.translation.width
+                        shift.height += value.translation.height
+                        drag = .zero
+                    } else if image != nil && (value.translation.height > 120 || value.predictedEndTranslation.height > 400) {
+                        close()
+                    } else {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { drag = .zero }
+                    }
+                }))
+        .onTapGesture(count: 2) {
+            guard image != nil else { return }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                if zoom > 1 { zoom = 1; shift = .zero } else { zoom = 2.5 }
+            }
+        }
         // Not while it's loading: a stray second tap on the tile would close it, and a view-once
         // photo is used up by then. The close button still works for a slow connection.
         .onTapGesture { if image != nil { close() } }
+        // Leaving the app closes it, as Signal does with view-once media: it isn't left on screen
+        // for the app switcher, or for whoever picks the phone up next.
+        .onChange(of: scenePhase) { _, phase in if phase == .background { close() } }
         .statusBarHidden()
         .task(id: image != nil) {
             guard image != nil, !replayable else { return }
