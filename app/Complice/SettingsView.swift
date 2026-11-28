@@ -199,6 +199,10 @@ struct SettingsView: View {
                     Text("Complice notifies you when your partner sends a photo.")
                 }
 
+                if UIApplication.shared.supportsAlternateIcons {
+                    Section("App Icon") { AppIconPicker() }
+                }
+
                 Section {
                     Toggle("Screen Lock", isOn: $screenLock)
                         .disabled(!canScreenLock && !screenLock)

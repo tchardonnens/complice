@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.56" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.57" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -55,6 +55,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Settings › App Icon; tools/make-alt-icons.js draws them.
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIcon-Paper AppIcon-Play AppIcon-Sunset AppIcon-Midnight AppIcon-Ruby"
   CompliceWidget:
     type: app-extension
     platform: iOS
