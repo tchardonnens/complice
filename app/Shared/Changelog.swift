@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.58", date: "2026-11-28", notes: ["Server: new versions are built and rolled out by themselves once they reach main, with no Mac needed."]),
     Release(version: "0.0.57", date: "2026-11-28", notes: ["Choose the app icon in Settings › App Icon: the two hearts in Classic, Paper, Play Mood, Sunset, Midnight or Ruby."]),
     Release(version: "0.0.56", date: "2026-11-28", notes: ["React to a message: touch and hold it and pick an emoji, or double-tap it for a ❤️. The same emoji again takes it back. Your partner needs this version to see reactions.", "Screen Lock in Settings › Privacy: Complice asks for Face ID or your passcode when it opens, right away or after a while away.", "The app switcher no longer shows the conversation."]),
     Release(version: "0.0.55", date: "2026-11-28", notes: ["See when your partner is typing: three dots on their side of the conversation, gone when their message arrives. Only the fact that someone is typing is shared, never what they type.", "Send and Camera swap with a livelier spring, and a quiet sound plays as a message leaves. Turn the sound off in Settings.", "Photos: pinch or double-tap to zoom in, drag down to close. Leaving the app closes the photo.", "Server: passes typing on between the two open apps, without storing it."]),
