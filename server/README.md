@@ -24,8 +24,8 @@ cargo test
 | `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic: the app's bundle id. |
 | `SIGNUPS` | `open` | `closed`: a code the server doesn't know starts nothing. Invites and pending setup codes still work. |
 
-Production runs with `SIGNUPS=closed`, so nobody can start a couple on the public server. To let a new
-couple set up, set `SIGNUPS=open` until their first phone has joined, then close it again.
+Production runs with `SIGNUPS=open`, so any new couple can set up. `SIGNUPS=closed` would serve only the
+couples already there.
 
 ## Deploy
 
