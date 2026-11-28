@@ -17,13 +17,15 @@ struct CompliceApp: App {
     }
 }
 
-/// Setup until there's a name and a couple code, then the two tabs.
+/// Setup until there's a name and a couple code, and the partner is in (or they chose not to
+/// wait), then the two tabs.
 struct RootView: View {
     @AppStorage("name", store: sharedDefaults) private var name = ""
     @AppStorage("code", store: sharedDefaults) private var code = ""
+    @AppStorage("setupPending", store: sharedDefaults) private var setupPending = false
 
     var body: some View {
-        if name.isEmpty || code.count < 16 {
+        if name.isEmpty || code.count < 16 || setupPending {
             OnboardingView()
         } else {
             MainView()

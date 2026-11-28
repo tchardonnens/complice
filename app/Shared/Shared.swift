@@ -287,14 +287,16 @@ enum API {
 
     /// Joins the couple with the code from setup or a partner's invite, registering this phone's
     /// key. The only request that carries a code; all others are signed.
-    static func pair(publicKey: Data) async throws {
-        struct Body: Encodable { let name: String; let key: String }
+    /// `join`: the person chose to join with a partner's code, so an unknown code is refused
+    /// instead of starting a new couple. Older servers ignore it.
+    static func pair(publicKey: Data, join: Bool) async throws {
+        struct Body: Encodable { let name: String; let key: String; let join: Bool }
         let code = (sharedDefaults.string(forKey: "code") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var req = URLRequest(url: try url("pair"))
         req.httpMethod = "POST"
         req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(Body(name: name, key: publicKey.base64EncodedString()))
+        req.httpBody = try JSONEncoder().encode(Body(name: name, key: publicKey.base64EncodedString(), join: join))
         try check(try await URLSession.shared.data(for: req))
     }
 
@@ -382,5 +384,42 @@ enum API {
     private static func check(_ result: (Data, URLResponse)) throws {
         guard let http = result.1 as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else { return }
         throw Failure(errorDescription: String(data: result.0, encoding: .utf8) ?? "Server error \(http.statusCode)", status: http.statusCode)
+    }
+}
+
+/// The code that starts a couple: 16 characters you can read out loud, in groups of four, with no
+/// 0/O or 1/I to mix up. It travels as text, or as a `complice://join` link in a QR code that the
+/// iPhone's Camera opens in Complice.
+enum CoupleCode {
+    static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+    static func make() -> String { group(String((0..<16).map { _ in alphabet.randomElement()! })) }
+
+    /// What someone typed or pasted, as the server knows it. Our codes come out uppercase in groups
+    /// whatever the spacing; an older code (a UUID) uppercase, and an invite (32 hex) lowercase.
+    static func normalize(_ typed: String) -> String {
+        let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compact = trimmed.uppercased().filter { $0 != "-" && !$0.isWhitespace }
+        if compact.count == 16, compact.allSatisfy(alphabet.contains) { return group(compact) }
+        if let uuid = UUID(uuidString: trimmed) { return uuid.uuidString }
+        if compact.count == 32, compact.allSatisfy(\.isHexDigit) { return compact.lowercased() }
+        return trimmed
+    }
+
+    static func link(_ code: String) -> URL {
+        var parts = URLComponents()
+        parts.scheme = "complice"
+        parts.host = "join"
+        parts.queryItems = [URLQueryItem(name: "code", value: code)]
+        return parts.url!
+    }
+
+    static func code(from link: URL) -> String? {
+        guard link.scheme == "complice", link.host == "join" else { return nil }
+        return URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "code" }?.value.map(normalize)
+    }
+
+    private static func group(_ s: String) -> String {
+        stride(from: 0, to: s.count, by: 4).map { String(s.dropFirst($0).prefix(4)) }.joined(separator: "-")
     }
 }

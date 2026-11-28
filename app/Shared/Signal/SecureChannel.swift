@@ -24,7 +24,7 @@ enum ChannelError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .identityChanged(let partner): "\(partner)'s safety number changed. Review it in Settings before sending."
-        case .partnerNotReady: "Your partner needs to update Complice before you can send them anything."
+        case .partnerNotReady: "Your partner hasn't finished setting up Complice yet. Once they've joined with your code, this will go through."
         case .photoKeyMissing: "This photo's key hasn't arrived yet. Pull to refresh, then try again."
         }
     }
@@ -96,12 +96,14 @@ enum SecureChannel {
 
     /// Joins the couple with the code from setup (or a partner's invite), once per device key.
     /// Asks the server nothing once paired.
-    static func pairIfNeeded() async throws {
+    static func pairIfNeeded(join: Bool = false) async throws {
         let key = try deviceKey()
-        guard try !crypto.read({ $0.device?.paired == true }) else { return }
-        try await API.pair(publicKey: key.publicKey.rawRepresentation)
+        guard !isPaired else { return }
+        try await API.pair(publicKey: key.publicKey.rawRepresentation, join: join)
         try withState { $0.state.device?.paired = true }
     }
+
+    static var isPaired: Bool { (try? crypto.read { $0.device?.paired == true }) == true }
 
     /// Forgets this phone's keys and conversation, as a reinstall would.
     static func reset() throws {

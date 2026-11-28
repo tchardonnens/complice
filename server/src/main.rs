@@ -978,6 +978,10 @@ struct Pairing {
     name: String,
     /// The phone's Ed25519 public key, base64; every later request is signed with it.
     key: String,
+    /// True when the person chose to join with a partner's code: an unknown code is then refused
+    /// instead of starting a new couple, so a typo can't split a couple in two. Older apps leave it out.
+    #[serde(default)]
+    join: bool,
 }
 
 /// Joins a phone to a couple with a code: `Authorization: Bearer <code>`. The code that starts a
@@ -993,7 +997,7 @@ async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Js
         return Err((StatusCode::BAD_REQUEST, "malformed key"));
     }
     let mut store = app.store.lock().await;
-    let couple = pair(&mut store, &hex(&Sha256::digest(code)), p.name.trim(), &p.key, app.signups_open, now())?;
+    let couple = pair(&mut store, &hex(&Sha256::digest(code)), p.name.trim(), &p.key, app.signups_open && !p.join, now())?;
     app.save(&store).await?;
     app.changed(&couple, p.name.trim());
     Ok(StatusCode::NO_CONTENT)

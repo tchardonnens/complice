@@ -18,6 +18,17 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.tchardonnens.complice</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>complice</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
@@ -31,10 +42,10 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Complice uses the camera to take a view-once photo for your partner.</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>When there's no internet, Complice can send your messages straight to your partner's phone nearby.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Complice uses Face ID to unlock when Screen Lock is on.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>When there's no internet, Complice can send your messages straight to your partner's phone nearby.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Complice saves a Play Mood photo to your library when its sender allows it.</string>
 	<key>UILaunchScreen</key>
