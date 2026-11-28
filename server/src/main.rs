@@ -227,7 +227,7 @@ struct App {
     apns_topic: String,
     /// (couple, who made it) for every change; each /events socket forwards only its own couple's,
     /// and not its own phone's: that app already knows what it just did.
-    events: broadcast::Sender<(String, String)>,
+    events: broadcast::Sender<(String, String, Event)>,
     /// False with SIGNUPS=closed: only couple codes already in the store are served.
     signups_open: bool,
     metrics: Metrics,
@@ -735,21 +735,53 @@ async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member
     let rx = app.events.subscribe();
     Ok(ws.on_upgrade(move |socket| async move {
         app.metrics.sockets.fetch_add(1, Ordering::Relaxed);
-        forward_changes(socket, rx, code, me).await;
+        forward_changes(socket, rx, &app, code, me).await;
         app.metrics.sockets.fetch_sub(1, Ordering::Relaxed);
     }))
 }
 
-async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String)>, code: String, me: String) {
+/// What an /events socket passes on to the partner's open app.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    /// Moods, photos or the inbox changed: the app fetches. Sent as "changed".
+    Changed,
+    /// The sender started or stopped typing, sent as "typing" or "stopped". Never stored and never
+    /// pushed: only an open app hears it, and it says nothing about what is typed.
+    Typing(bool),
+}
+
+/// The text frame a socket sends for `event`.
+fn frame(event: Event) -> &'static str {
+    match event {
+        Event::Changed => "changed",
+        Event::Typing(true) => "typing",
+        Event::Typing(false) => "stopped",
+    }
+}
+
+/// What a text frame from the app means: only typing can be said over the socket.
+fn typing_frame(text: &str) -> Option<bool> {
+    match text {
+        "typing" => Some(true),
+        "stopped" => Some(false),
+        _ => None,
+    }
+}
+
+async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String, Event)>, app: &App, code: String, me: String) {
     // Pings keep idle proxies (Cloudflare cuts WebSockets silent for 100 s) from dropping the connection and reveal dead clients.
     let mut ping = tokio::time::interval(Duration::from_secs(25));
+    let mut typing = false;
     loop {
         tokio::select! {
             event = rx.recv() => match event {
-                Ok((couple, by)) if couple != code || by == me => {}
+                Ok((couple, by, _)) if couple != code || by == me => {}
+                Ok((_, _, event)) => {
+                    if socket.send(Message::Text(frame(event).into())).await.is_err() { break }
+                }
                 // Lagged: some events were dropped, but one "changed" covers them all.
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if socket.send(Message::Text("changed".into())).await.is_err() { break }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if socket.send(Message::Text(frame(Event::Changed).into())).await.is_err() { break }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
@@ -757,16 +789,28 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(Str
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() { break }
             }
             incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(on) = typing_frame(text.as_str()) {
+                        typing = on;
+                        app.typing(&code, &me, on);
+                    }
+                }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
         }
     }
+    // The app closed mid-sentence: the partner's indicator goes now instead of timing out.
+    if typing { app.typing(&code, &me, false) }
 }
 
 impl App {
     fn changed(&self, code: &str, by: &str) {
-        let _ = self.events.send((code.to_string(), by.to_string())); // Err only means no app is open right now
+        let _ = self.events.send((code.to_string(), by.to_string(), Event::Changed)); // Err only means no app is open right now
+    }
+
+    fn typing(&self, code: &str, by: &str, on: bool) {
+        let _ = self.events.send((code.to_string(), by.to_string(), Event::Typing(on)));
     }
 
     /// Pushes in the background so the request answers right away; a failed push only gets logged.
@@ -1144,6 +1188,16 @@ impl Apns {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typing_travels_as_its_own_frames() {
+        assert_eq!(super::typing_frame("typing"), Some(true));
+        assert_eq!(super::typing_frame("stopped"), Some(false));
+        assert_eq!(super::typing_frame("changed"), None, "an app can't make the partner refetch");
+        assert_eq!(super::frame(super::Event::Typing(true)), "typing");
+        assert_eq!(super::frame(super::Event::Typing(false)), "stopped");
+        assert_eq!(super::frame(super::Event::Changed), "changed");
+    }
+
     use super::*;
 
     #[test]
