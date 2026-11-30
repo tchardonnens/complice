@@ -20,6 +20,8 @@
 //! The server is public, so with SIGNUPS=closed a code it doesn't know starts nothing: nobody can
 //! make up a couple to store files here. Set SIGNUPS=open while a new couple sets up.
 
+mod media;
+
 use axum::{
     body::Bytes,
     extract::{
@@ -386,6 +388,11 @@ async fn main() {
         .route("/keys/device", get(device_keys))
         .route("/provision/{id}", get(take_provision).put(put_provision))
         .route("/invite", post(invite))
+        // Stickers and GIFs: media.rs.
+        .route("/media", post(media::upload))
+        .route("/media/{id}", get(media::download).delete(media::delete))
+        .route("/gifs", get(media::search))
+        .route("/gifs/file", get(media::file))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))

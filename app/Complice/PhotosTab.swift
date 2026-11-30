@@ -9,6 +9,7 @@ struct PhotosTab: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLibrary = false
     @State private var showCamera = false
+    @State private var showMediaPicker = false
     @State private var picked: PhotosPickerItem?
     @State private var viewing: Viewing?
     /// Why the photo couldn't be shown; told once the viewer has closed, since an alert can't
@@ -186,6 +187,9 @@ struct PhotosTab: View {
                 if let replyingTo, !ids.contains(replyingTo.id) { self.replyingTo = nil }
             }
             .sheet(item: $info) { MessageInfo(id: $0.id) }
+            .sheet(isPresented: $showMediaPicker) {
+                MediaPicker(replyTo: replyingTo?.id) { withAnimation(AppModel.motion) { replyingTo = nil } }
+            }
             .task {
                 while !Task.isCancelled {
                     advanceClock()
@@ -271,7 +275,7 @@ struct PhotosTab: View {
                 .lineLimit(1...5)
                 .focused($typing)
                 .padding(.leading, 14)
-                .padding(.trailing, 44) // room for the button inside the field
+                .padding(.trailing, trimmedDraft.isEmpty ? 88 : 44) // room for the buttons inside the field
                 .padding(.vertical, 9)
                 .frame(minHeight: 44)
                 .glass(.rect(cornerRadius: 22, style: .continuous))
@@ -303,12 +307,21 @@ struct PhotosTab: View {
             .disabled(model.catchingUp != nil)
             .opacity(model.catchingUp != nil ? 0.5 : 1)
             .transition(.scale(scale: 0.1).combined(with: .opacity))
-        } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
-            Button { showCamera = true } label: {
-                Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44)
-                    .foregroundStyle(.secondary)
+        } else {
+            HStack(spacing: 0) {
+                Button { typing = false; showMediaPicker = true } label: {
+                    Image("ph.sticker").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Stickers and GIFs")
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button { showCamera = true } label: {
+                        Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("Take Photo")
+                }
             }
-            .accessibilityLabel("Take Photo")
             .transition(.scale(scale: 0.1).combined(with: .opacity))
         }
     }
@@ -358,7 +371,7 @@ struct PhotosTab: View {
     private func quote(for id: String?) -> Quote? {
         guard let id else { return nil }
         guard let original = model.messages.first(where: { $0.id == id }) else { return Quote(id: id, from: nil, text: nil) }
-        return Quote(id: id, from: original.from == model.me ? "You" : original.from, text: original.text)
+        return Quote(id: id, from: original.from == model.me ? "You" : original.from, text: original.summary)
     }
 
     /// A tap on a quote scrolls to the original, which then pulses so it's easy to spot.
@@ -379,7 +392,7 @@ struct PhotosTab: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(message.from == model.me ? "Replying to yourself" : "Replying to \(message.from)")
                     .font(.caption.weight(.semibold))
-                Text(message.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(message.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
             Button { withAnimation(AppModel.motion) { replyingTo = nil } } label: {
@@ -551,8 +564,16 @@ private struct MessageBubble: View {
          message.myReaction.map { "you reacted \($0)" }].compactMap { $0 }.joined(separator: ", ")
     }
 
+    @ViewBuilder private var content: some View {
+        if let item = message.shownMedia {
+            MediaBubble(item: item, mine: mine, quote: quote, onQuote: onQuote)
+        } else {
+            BubbleText(text: message.text, mine: mine, first: first, last: last, quote: quote, onQuote: onQuote)
+        }
+    }
+
     private var swipeable: some View {
-        BubbleText(text: message.text, mine: mine, first: first, last: last, quote: quote, onQuote: onQuote)
+        content
             .scaleEffect(highlighted ? 1.06 : 1, anchor: mine ? .trailing : .leading)
             .animation(.spring(response: 0.3, dampingFraction: 0.5), value: highlighted)
             .modifier(MessageSwipe(swiping: $swiping, onReply: onReply, onInfo: onInfo))
@@ -580,7 +601,13 @@ private struct MessageBubble: View {
                 }
                 .controlGroupStyle(.palette)
                 Button(action: onReply) { Label("Reply", image: "ph.arrow-bend-up-left") }
-                Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                if let item = message.shownMedia {
+                    if !item.isGIF, model.media[item.id] != nil {
+                        Button { model.saveSticker(message) } label: { Label("Save to My Stickers", image: "ph.sticker") }
+                    }
+                } else {
+                    Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
+                }
                 Button(action: onInfo) { Label("Info", image: "ph.info") }
                 if model.mightBeLost(message) {
                     Button { Task { await model.resend(message) } } label: { Label("Send Again", image: "ph.arrow-clockwise") }
@@ -598,7 +625,7 @@ private struct MessageBubble: View {
                 }
             }
             .animation(AppModel.motion, value: vanishing)
-            .accessibilityLabel("\(message.from): \(message.text), \(message.at.formatted(.dateTime.hour().minute()))\(reactions.isEmpty ? "" : ", " + reactionsLabel)")
+            .accessibilityLabel("\(message.from): \(message.summary), \(message.at.formatted(.dateTime.hour().minute()))\(reactions.isEmpty ? "" : ", " + reactionsLabel)")
             .accessibilityAction(named: "React with a heart") { onReact("❤️") }
     }
 }
@@ -664,6 +691,68 @@ private struct MessageFooter: View {
         guard receipts else { return "Sent" }
         if message.seenAt != nil { return "Seen" }
         return message.deliveredAt != nil ? "Delivered" : "Sent"
+    }
+}
+
+/// A sticker or GIF: no bubble, as in Messages. Its size is known from the message, so the space
+/// is there before it downloads; a GIF gets round corners, a sticker keeps its own outline.
+private struct MediaBubble: View {
+    @Environment(AppModel.self) private var model
+    let item: Media
+    let mine: Bool
+    let quote: Quote?
+    let onQuote: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+            if let quote { quoted(quote) }
+            picture
+                .frame(width: size.width, height: size.height)
+                .task(id: item.id) { await model.loadMedia(item) }
+        }
+    }
+
+    @ViewBuilder private var picture: some View {
+        let shape = RoundedRectangle(cornerRadius: item.isGIF ? 18 : 0, style: .continuous)
+        if let data = model.media[item.id] {
+            AnimatedImage(data: data).scaledToFit().clipShape(shape)
+        } else {
+            ZStack {
+                if item.isGIF { shape.fill(Color(.secondarySystemBackground)) }
+                if model.mediaFailed.contains(item.id) {
+                    Button {
+                        model.mediaFailed.remove(item.id)
+                        Task { await model.loadMedia(item) }
+                    } label: {
+                        Label("Tap to Retry", image: "ph.arrow-clockwise").font(.footnote)
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    ProgressView()
+                }
+            }
+        }
+    }
+
+    /// At most 150 pt for a sticker, 240 pt wide (or 300 pt tall) for a GIF, in its own proportions.
+    private var size: CGSize {
+        let (w, h) = (max(item.width ?? 1, 1), max(item.height ?? 1, 1))
+        let (maxW, maxH): (Double, Double) = item.isGIF ? (240, 300) : (150, 150)
+        let scale = min(maxW / w, maxH / h)
+        return CGSize(width: (w * scale).rounded(), height: (h * scale).rounded())
+    }
+
+    private func quoted(_ quote: Quote) -> some View {
+        HStack(spacing: 6) {
+            Image("ph.arrow-bend-up-left").resizable().frame(width: 12, height: 12)
+            Text(quote.text.map { "\(quote.from ?? ""): \($0)" } ?? "Message gone").lineLimit(1)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemBackground), in: .capsule)
+        .onTapGesture { if quote.text != nil { onQuote(quote.id) } }
     }
 }
 
@@ -893,7 +982,7 @@ private struct MessageInfo: View {
     private func details(_ message: ChatMessage) -> some View {
         let mine = message.from == model.me
         return List {
-            Section { Text(message.text).lineLimit(6) }
+            Section { Text(message.summary).lineLimit(6) }
             Section {
                 row(mine ? "Sent" : "Received", message.at)
                 if mine {

@@ -192,7 +192,7 @@ struct MacChatView: View {
     private func quote(for id: String?) -> MacBubble.Quote? {
         guard let id else { return nil }
         guard let original = model.messages.first(where: { $0.id == id }) else { return .gone }
-        return .text(from: original.from == model.me ? "You" : original.from, text: original.text, id: id)
+        return .text(from: original.from == model.me ? "You" : original.from, text: original.summary, id: id)
     }
 
     private func jump(to id: String, with proxy: ScrollViewProxy) {
@@ -267,7 +267,7 @@ struct MacChatView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Replying to \(message.from == model.me ? "yourself" : message.from)")
                     .font(.caption.weight(.semibold))
-                Text(message.text).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Text(message.summary).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
             Button { replyingTo = nil } label: { Image("ph.x").resizable().frame(width: 12, height: 12) }
@@ -319,8 +319,16 @@ struct MacChatView: View {
         }
     }
 
+    /// A dropped or pasted GIF goes as a GIF in the conversation; any other image as a view-once photo.
     private func sendDropped(_ provider: NSItemProvider) {
-        Task { await model.sendPhoto { await imageData(from: provider) } }
+        Task {
+            if provider.hasItemConformingToTypeIdentifier(UTType.gif.identifier) || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               let data = await imageData(from: provider), isAnimatedImage(data) {
+                await model.sendGIF(data, replyTo: replyingTo?.id)
+            } else {
+                await model.sendPhoto { await imageData(from: provider) }
+            }
+        }
     }
 
     private func pastePhoto() {

@@ -95,7 +95,7 @@ private struct ChatRow: View {
         if model.partnerTyping { return "typing…" }
         if model.playOn { return "Play Mood is on" }
         guard let last = model.messages.last else { return "Messages disappear 30 s after they're seen" }
-        return (last.from == model.me ? "You: " : "") + last.text
+        return (last.from == model.me ? "You: " : "") + last.summary
     }
 }
 

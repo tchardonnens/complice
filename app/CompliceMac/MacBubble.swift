@@ -49,7 +49,9 @@ struct MacBubble: View {
     // MARK: Parts
 
     @ViewBuilder private var content: some View {
-        if let count = jumboEmojiCount(message.text) {
+        if let item = message.shownMedia {
+            MacMediaView(item: item)
+        } else if let count = jumboEmojiCount(message.text) {
             Text(message.text)
                 .font(.system(size: 14 * jumboEmojiScale(count)))
                 .scaleEffect(highlighted ? 1.08 : 1)
@@ -147,9 +149,8 @@ struct MacBubble: View {
                 Button(message.myReaction == emoji ? "\(emoji) (remove)" : emoji) { react(emoji) }
             }
         }
-        Button("Copy") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(message.text, forType: .string)
+        if message.shownMedia == nil {
+            copyButton
         }
         if model.mightBeLost(message) {
             Divider()
@@ -158,6 +159,13 @@ struct MacBubble: View {
         if model.canUnsend(message) {
             Divider()
             Button("Delete for Both of You", role: .destructive) { Task { await model.unsend(message) } }
+        }
+    }
+
+    private var copyButton: some View {
+        Button("Copy") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(message.text, forType: .string)
         }
     }
 
@@ -315,5 +323,34 @@ struct MacUploadTile: View {
             .padding(8)
             .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 16))
         }
+    }
+}
+
+/// A sticker or GIF in a message, at its own proportions, fetched and decrypted as it appears.
+struct MacMediaView: View {
+    @Environment(AppModel.self) private var model
+    let item: Media
+
+    var body: some View {
+        Group {
+            if let data = model.media[item.id] {
+                AnimatedImage(data: data).scaledToFit()
+            } else if model.mediaFailed.contains(item.id) {
+                Button("Couldn't load. Click to try again") { Task { await model.loadMedia(item) } }
+                    .buttonStyle(.link)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(.rect(cornerRadius: item.kind == Media.gif ? 14 : 0))
+        .task(id: item.id) { await model.loadMedia(item) }
+    }
+
+    /// At most 240 pt on its longer side.
+    private var size: CGSize {
+        let w = max(item.width ?? 240, 1), h = max(item.height ?? 240, 1)
+        let scale = min(240 / max(w, h), 1.5)
+        return CGSize(width: w * scale, height: h * scale)
     }
 }
