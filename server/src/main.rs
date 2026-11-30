@@ -191,6 +191,13 @@ struct LinkJoin {
     label: String,
 }
 
+/// GET /keys/device?name=…&device=…: a name in the query, where any character is safe.
+#[derive(Deserialize)]
+struct DeviceQuery {
+    name: String,
+    device: u32,
+}
+
 #[derive(Deserialize)]
 struct UnsendQuery {
     /// How many of the partner's devices the sender sent it to: it's taken back only while all of
@@ -376,7 +383,7 @@ async fn main() {
         .route("/link/join", post(link_join))
         .route("/linked", get(linked_devices))
         .route("/linked/{device}", axum::routing::delete(unlink))
-        .route("/keys/{name}/{device}", get(device_keys))
+        .route("/keys/device", get(device_keys))
         .route("/provision/{id}", get(take_provision).put(put_provision))
         .route("/invite", post(invite))
         .route("/health", get(|| async { "ok" }))
@@ -1233,7 +1240,7 @@ async fn unlink(State(app): State<Arc<App>>, Extension(member): Extension<Member
 
 /// The Signal keys of one device in the couple (the partner's or one of my own), with one one-time
 /// prekey, which the server removes for the asker.
-async fn device_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path((name, device)): Path<(String, u32)>) -> Result<Json<PartnerKeys>, Error> {
+async fn device_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Query(DeviceQuery { name, device }): Query<DeviceQuery>) -> Result<Json<PartnerKeys>, Error> {
     let code = member.couple.as_str();
     if name == member.name && device == member.device {
         return Err((StatusCode::BAD_REQUEST, "that's this device"));
