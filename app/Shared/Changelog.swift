@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.81", date: "2026-11-30", notes: ["Stickers and GIFs: a tidier picker that shows more at once. GIFs sit three to a row, and From Photos is the first tile in both tabs, full size."]),
     Release(version: "0.0.80", date: "2026-11-30", notes: ["Complice for Mac: a bigger app icon that fills its space in the Dock."]),
     Release(version: "0.0.79", date: "2026-11-30", notes: ["Complice for Mac: linking to your iPhone works, instead of stopping with \"the file couldn't be saved\"."]),
     Release(version: "0.0.78", date: "2026-11-30", notes: ["Complice for Mac comes to TestFlight: its Conversation menu stays greyed out until the Mac is linked to your iPhone."]),

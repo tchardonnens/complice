@@ -33,11 +33,7 @@ struct MediaPicker: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if tab == .stickers {
-                        if query.isEmpty { myStickers }
-                    } else if query.isEmpty {
-                        fromPhotos
-                    }
+                    if tab == .stickers && query.isEmpty { myStickers }
                     giphy
                 }
                 .padding(.horizontal, 16)
@@ -90,44 +86,48 @@ struct MediaPicker: View {
     private var myStickers: some View {
         VStack(alignment: .leading, spacing: 8) {
             header("My Stickers")
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
-                PhotosPicker(selection: $newSticker, matching: .images) {
-                    VStack(spacing: 4) {
-                        Image("ph.plus").resizable().frame(width: 22, height: 22)
-                        Text("From Photo").font(.caption2)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .aspectRatio(1, contentMode: .fit)
-                    .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Make a Sticker from a Photo")
-                if model.makingSticker {
-                    ProgressView().frame(maxWidth: .infinity).aspectRatio(1, contentMode: .fit)
-                }
-                ForEach(model.stickers) { sticker in
-                    MyStickerCell(sticker: sticker) {
-                        sent()
-                        Task { await model.send(sticker, replyTo: replyTo) }
-                    }
-                    .transition(.scale.combined(with: .opacity))
-                }
-            }
             if model.stickers.isEmpty && !model.makingSticker {
-                Text("Pick a photo and Complice cuts out who's in it, like a sticker. Long-press a sticker your partner sends to keep it here.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                // Nothing saved yet: the tile, with what it's for beside it.
+                HStack(spacing: 12) {
+                    makeSticker.frame(width: 80)
+                    Text("Make one from a photo, or touch and hold a sticker your partner sends to keep it.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                    makeSticker
+                    if model.makingSticker {
+                        ProgressView().frame(maxWidth: .infinity).aspectRatio(1, contentMode: .fit)
+                    }
+                    ForEach(model.stickers) { sticker in
+                        MyStickerCell(sticker: sticker) {
+                            sent()
+                            Task { await model.send(sticker, replyTo: replyTo) }
+                        }
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
             }
         }
     }
 
-    private var fromPhotos: some View {
-        PhotosPicker(selection: $photoGIF, matching: .images) {
-            Label { Text("GIF from Photos") } icon: { Image("ph.image") }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 12, style: .continuous))
+    private var makeSticker: some View {
+        photoTile(selection: $newSticker, icon: "ph.plus").accessibilityLabel("Make a Sticker from a Photo")
+    }
+
+    /// The first cell of a grid: pick a photo to make a sticker, or to send as a GIF.
+    private func photoTile(selection: Binding<PhotosPickerItem?>, icon: String) -> some View {
+        PhotosPicker(selection: selection, matching: .images) {
+            VStack(spacing: 4) {
+                Image(icon).resizable().frame(width: 22, height: 22)
+                Text("From Photos").font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 12, style: .continuous))
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .aspectRatio(1, contentMode: .fit)
     }
 
     @ViewBuilder private var giphy: some View {
@@ -142,7 +142,11 @@ struct MediaPicker: View {
                 if results.isEmpty {
                     Text("Nothing found.").font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 24)
                 }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: tab == .stickers ? 4 : 2), spacing: 6) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: tab == .stickers ? 4 : 3), spacing: 6) {
+                    if tab == .gifs && query.isEmpty {
+                        photoTile(selection: $photoGIF, icon: "ph.image")
+                            .accessibilityLabel("Send a GIF from Photos")
+                    }
                     ForEach(results) { gif in
                         GIFCell(gif: gif, fill: tab == .gifs) { preview in
                             sent()
@@ -226,7 +230,7 @@ private struct GIFCell: View {
     var body: some View {
         Button { onTap(data) } label: {
             Color.clear
-                .aspectRatio(fill ? 1.4 : 1, contentMode: .fit)
+                .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     if let data {
                         if fill { AnimatedImage(data: data).scaledToFill() } else { AnimatedImage(data: data).scaledToFit() }
