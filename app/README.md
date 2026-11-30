@@ -1,6 +1,6 @@
-# Complice for iPhone
+# Complice for iPhone and Mac
 
-SwiftUI app, home screen widget and share extension. The Xcode project is generated from `project.yml`.
+SwiftUI app, home screen widget and share extension, and a native Mac app. The Xcode project is generated from `project.yml`.
 
 ```sh
 cd app
@@ -13,6 +13,7 @@ Versions are semantic (major.minor.patch). For a release, add an entry at the to
 | Folder | Contents |
 | --- | --- |
 | `Complice/` | The app: Mood and Chat tabs, settings. |
+| `CompliceMac/` | The Mac app: one window with a sidebar, menu commands, the menu bar mood, linking to the iPhone. |
 | `CompliceWidget/` | The widget showing your partner's mood. |
 | `CompliceShare/` | Share extension for sending a photo from other apps. |
 | `Core/` | The app's model and the little that differs between iPhone and Mac, for both apps. |
@@ -22,6 +23,23 @@ Versions are semantic (major.minor.patch). For a release, add an entry at the to
 | `tools/` | TestFlight upload, Phosphor icon import, app icon generator. |
 
 The app talks to `https://complice.thomascdnns.com` by default; Settings › Server changes it.
+
+## The Mac app
+
+The Mac links to your iPhone as a second device, like Signal Desktop: it shows a QR code, the
+iPhone's Camera opens it in Complice, and the iPhone hands the Mac its identity key (sealed to a key
+in the QR code), so the partner's safety number doesn't change. From then on every message is
+encrypted for each device of both people (`SecureChannel.send`).
+
+Signal publishes libsignal prebuilt for iOS only, so build it for the Mac once:
+
+```sh
+brew install protobuf cmake       # and Rust from https://rustup.rs
+tools/build-libsignal-mac.sh      # into Packages/LibSignalFfiMac/LibSignalFfi.xcframework
+xcodegen generate && open Complice.xcodeproj   # then run the CompliceMac scheme
+```
+
+Until it's built, the iPhone app builds as usual and the Mac scheme stops with a message saying so.
 
 ## Encryption state
 

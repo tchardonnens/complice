@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 /// Compiled into both the app and the widget. Settings live in the App Group so the widget can read them.
 let sharedDefaults = UserDefaults(suiteName: "group.com.tchardonnens.complice")!
 
+let defaultServer = "https://complice.thomascdnns.com"
+/// Where the server lived while it was reachable only over Tailscale; saved settings move off it.
+let tailnetServer = "https://complice.taild63b70.ts.net"
+
 struct Mood: Codable, Equatable {
     let from: String
     let mood: String
@@ -325,6 +329,53 @@ enum API {
         req.httpBody = try JSONEncoder().encode(Body(name: name, key: publicKey.base64EncodedString(), join: join))
         try check(try await URLSession.shared.data(for: req))
     }
+
+    // MARK: Linking a device (a Mac) to my phone
+
+    /// A one-time code, good for 10 minutes, that links a new device to this phone.
+    static func link() async throws -> String {
+        struct Link: Decodable { let code: String }
+        return try decoder.decode(Link.self, from: try await call("link", method: "POST")).code
+    }
+
+    /// Leaves the sealed provisioning message where the new device is waiting for it.
+    static func putProvision(id: String, body: String) async throws {
+        var req = try request(url("provision/\(id)"))
+        req.httpMethod = "PUT"
+        req.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(body.utf8)
+        _ = try await fetch(req)
+    }
+
+    /// On the new device, unsigned (the server doesn't know it yet): the phone's sealed message,
+    /// or nil while it isn't there.
+    static func takeProvision(id: String, server: String) async throws -> String? {
+        guard let base = URL(string: server.trimmingCharacters(in: .whitespaces)), base.scheme != nil else {
+            throw Failure(errorDescription: "That server address doesn't look right.")
+        }
+        let result = try await URLSession.shared.data(for: URLRequest(url: base.appending(path: "provision/\(id)")))
+        if (result.1 as? HTTPURLResponse)?.statusCode == 404 { return nil }
+        try check(result)
+        return String(data: result.0, encoding: .utf8)
+    }
+
+    /// On the new device: joins my phone with the code it sent, under this device's own key.
+    static func linkJoin(code: String, publicKey: Data, label: String) async throws -> (name: String, device: UInt32) {
+        struct Body: Encodable { let key: String; let label: String }
+        struct Joined: Decodable { let name: String; let device: UInt32 }
+        var req = URLRequest(url: try url("link/join"))
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(key: publicKey.base64EncodedString(), label: label))
+        let result = try await URLSession.shared.data(for: req)
+        try check(result)
+        let joined = try decoder.decode(Joined.self, from: result.0)
+        return (joined.name, joined.device)
+    }
+
+    /// Unlinks one of my linked devices.
+    static func unlink(_ device: UInt32) async throws { _ = try await call("linked/\(device)", method: "DELETE") }
 
     /// A one-time code for my partner's new phone; it replaces their old one.
     static func invite() async throws -> String {

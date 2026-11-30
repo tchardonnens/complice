@@ -146,6 +146,47 @@ enum SecureChannel {
         conversation.forget()
     }
 
+    // MARK: Linking a device
+
+    /// What this phone hands a device it links: who I am, my identity key pair, and the partner as
+    /// this phone trusts them. It travels sealed to the new device's key (see `Linking`).
+    static func provision(code: String) throws -> Linking.Provision {
+        try crypto.read { state in
+            Linking.Provision(name: myName, server: sharedDefaults.string(forKey: "server") ?? defaultServer,
+                              identity: state.identity, partnerName: state.partnerName,
+                              partnerIdentity: state.partnerIdentity, verified: state.verified, code: code)
+        }
+    }
+
+    /// On the new device: starts its encryption state from the phone's identity (so the safety
+    /// number stays the same), joins as a linked device, and publishes its own keys.
+    static func adopt(_ provision: Linking.Provision, label: String) async throws {
+        try reset()
+        sharedDefaults.set(provision.name, forKey: "name")
+        sharedDefaults.set(provision.server, forKey: "server")
+        var fresh = try CryptoState.generate(identity: try IdentityKeyPair(bytes: provision.identity))
+        fresh.partnerName = provision.partnerName
+        fresh.partnerIdentity = provision.partnerIdentity
+        fresh.verified = provision.verified
+        try crypto.change { $0 = fresh }
+        let key = try deviceKey()
+        let joined = try await API.linkJoin(code: provision.code, publicKey: key.publicKey.rawRepresentation, label: label)
+        try withState { store in
+            store.state.deviceId = joined.device
+            store.state.device?.paired = true
+        }
+        try await publishKeys()
+    }
+
+    /// My own other devices that are linked (on the phone: the Mac), from the last /sync.
+    static func myLinkedDevices() -> [DeviceRef] {
+        guard let known = try? crypto.read({ ($0.devices, $0.deviceId ?? 1) }), let devices = known.0 else { return [] }
+        return devices.filter { $0.name == myName && $0.device != known.1 }
+    }
+
+    /// This device's number: 1 for a phone, 2 and up for a linked device.
+    static var deviceNumber: UInt32 { ((try? crypto.read { $0.deviceId }) ?? nil) ?? 1 }
+
     // MARK: Keys
 
     /// Pairs if needed, publishes this phone's public keys once, and tops up one-time prekeys

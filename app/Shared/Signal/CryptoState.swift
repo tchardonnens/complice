@@ -40,8 +40,10 @@ struct CryptoState: Codable, Equatable {
     var devices: [DeviceRef]? = nil
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
-    static func generate() throws -> CryptoState {
-        let identity = IdentityKeyPair.generate()
+    static func generate() throws -> CryptoState { try generate(identity: IdentityKeyPair.generate()) }
+
+    /// A linked device's keys: its phone's identity, with its own prekeys and registration id.
+    static func generate(identity: IdentityKeyPair) throws -> CryptoState {
         let signed = PrivateKey.generate()
         let kyber = KEMKeyPair.generate()
         let now = UInt64(Date().timeIntervalSince1970 * 1000)

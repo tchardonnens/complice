@@ -10,3 +10,6 @@ server/target/
 server/complice.json
 server/photos/
 .build-sim/
+
+# app/tools/build-libsignal-mac.sh builds it on the Mac
+app/Packages/LibSignalFfiMac/LibSignalFfi.xcframework/
