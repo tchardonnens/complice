@@ -11,6 +11,6 @@ let built = FileManager.default.fileExists(atPath: Context.packageDirectory + "/
 
 let package = Package(
     name: "LibSignalFfiMac",
-    products: [.library(name: "LibSignalFfiMac", targets: [built ? "LibSignalFfi" : "NotBuiltYet"])],
-    targets: [built ? .binaryTarget(name: "LibSignalFfi", path: xcframework) : .target(name: "NotBuiltYet")]
+    products: [.library(name: "LibSignalFfiMac", targets: [built ? "LibSignalFfiMacBinary" : "NotBuiltYet"])],
+    targets: [built ? .binaryTarget(name: "LibSignalFfiMacBinary", path: xcframework) : .target(name: "NotBuiltYet")]
 )

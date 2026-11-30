@@ -86,24 +86,26 @@ struct CompliceCommands: Commands {
                 .disabled(!linked)
         }
         CommandMenu("Conversation") {
-            Button("New Message") { show(.chat); ui.focusComposer += 1 }
-                .keyboardShortcut("n")
-            Button("Send Photo…") { show(.chat); ui.choosePhoto += 1 }
-                .keyboardShortcut("o")
-            Divider()
-            Button("Reply to Last Message") { show(.chat); ui.replyToLast += 1 }
-                .keyboardShortcut("r")
-            Button("Love Last Message") { show(.chat); ui.loveLast += 1 }
-                .keyboardShortcut("l")
-            Divider()
-            Button("Play Mood") {
-                Task { model.playOn ? await model.stopPlay() : await model.startPlay() }
+            Group {
+                Button("New Message") { show(.chat); ui.focusComposer += 1 }
+                    .keyboardShortcut("n")
+                Button("Send Photo…") { show(.chat); ui.choosePhoto += 1 }
+                    .keyboardShortcut("o")
+                Divider()
+                Button("Reply to Last Message") { show(.chat); ui.replyToLast += 1 }
+                    .keyboardShortcut("r")
+                Button("Love Last Message") { show(.chat); ui.loveLast += 1 }
+                    .keyboardShortcut("l")
+                Divider()
+                Button("Play Mood") {
+                    Task { model.playOn ? await model.stopPlay() : await model.startPlay() }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                Button("Refresh") { Task { await model.retry() } }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
             }
-            .keyboardShortcut("p", modifiers: [.command, .shift])
-            Button("Refresh") { Task { await model.retry() } }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(!linked)
         }
-        .disabled(!linked)
         CommandGroup(after: .sidebar) {
             Button("Chat") { show(.chat) }.keyboardShortcut("1")
             Button("Mood") { show(.mood) }.keyboardShortcut("2")

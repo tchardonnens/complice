@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.78", date: "2026-11-30", notes: ["Complice for Mac comes to TestFlight: its Conversation menu stays greyed out until the Mac is linked to your iPhone."]),
     Release(version: "0.0.77", date: "2026-11-30", notes: ["Complice for Mac: a real Mac app, with your conversation and moods side by side, menus and keyboard shortcuts (Return sends, ⌘R replies, ⌘O sends a photo), photos you drag onto the window or paste, notifications with a Dock badge, and your partner's mood in the menu bar.", "Link your Mac in a few seconds: open Complice on it, point your iPhone's Camera at the code it shows, and choose Link Mac. Your safety number stays the same. See and unlink your Mac in Settings › Linked Devices.", "Your partner needs version 0.0.76 or later for their messages to reach your Mac."]),
     Release(version: "0.0.76", date: "2026-11-30", notes: ["Getting ready for Complice on the Mac: once you link a Mac, every message, reaction and receipt reaches each of your devices, and a message you see on one disappears on the other too. Your partner needs this version for their messages to reach your Mac."]),
     Release(version: "0.0.75", date: "2026-11-30", notes: ["Server: measures how long it takes to answer each request, so slow moments show up on the dashboard."]),
