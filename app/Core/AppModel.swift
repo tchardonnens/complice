@@ -88,10 +88,10 @@ final class AppModel {
 
     /// Play Mood photos I've opened, decoded, so a tile scrolling back into view doesn't download
     /// and decrypt the photo again. In memory only, and emptied when Play Mood ends.
-    @ObservationIgnored private var previews: [String: UIImage] = [:]
+    @ObservationIgnored private var previews: [String: PlatformImage] = [:]
 
     /// The preview of a Play Mood photo I've already opened (fetching it doesn't open anything).
-    func preview(_ photo: PhotoInfo) async -> UIImage? {
+    func preview(_ photo: PhotoInfo) async -> PlatformImage? {
         if let cached = previews[photo.id] { return cached }
         guard let data = try? await SecureChannel.openPhoto(photo), let image = await decoded(data) else { return nil }
         previews[photo.id] = image
@@ -120,7 +120,7 @@ final class AppModel {
 
     struct Upload: Identifiable {
         let id = UUID()
-        var thumbnail: UIImage?
+        var thumbnail: PlatformImage?
         /// The photo ready to go, kept until the server has it so a failed upload can be retried.
         var jpeg: Data?
         /// Why it didn't go: the tile then offers Retry and Delete.
@@ -142,14 +142,14 @@ final class AppModel {
         /// The photo's id in the conversation.
         let id: String
         let at: Date
-        let image: UIImage
+        let image: PlatformImage
 
         static func == (a: Backdrop, b: Backdrop) -> Bool { a.id == b.id }
     }
 
     /// Snappy springs, or a short crossfade when Reduce Motion is on.
     static var motion: Animation {
-        UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.2) : .snappy
+        Platform.reduceMotion ? .easeInOut(duration: 0.2) : .snappy
     }
 
     /// How long a seen message or opened photo takes to dissolve away.
@@ -157,7 +157,7 @@ final class AppModel {
 
     /// A slow dissolve for what disappears, or the same short crossfade when Reduce Motion is on.
     static var vanish: Animation {
-        UIAccessibility.isReduceMotionEnabled ? .easeInOut(duration: 0.2) : .easeIn(duration: vanishDuration)
+        Platform.reduceMotion ? .easeInOut(duration: 0.2) : .easeIn(duration: vanishDuration)
     }
 
     func refresh() async {
@@ -209,7 +209,7 @@ final class AppModel {
             // Once per launch: the token rarely changes, and iOS hands it over again when it does.
             if !registeredForPush, status == .authorized || status == .provisional {
                 registeredForPush = true
-                UIApplication.shared.registerForRemoteNotifications()
+                Platform.registerForRemoteNotifications()
             }
         } catch is CancellationError {
             // The app went inactive mid-refresh (an alert, Control Center); the next activation refreshes.
@@ -488,7 +488,7 @@ final class AppModel {
 
     func enableNotifications() async {
         if (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true {
-            UIApplication.shared.registerForRemoteNotifications()
+            Platform.registerForRemoteNotifications()
         }
         canAskForNotifications = false
     }
@@ -681,7 +681,7 @@ final class AppModel {
             fail("The photo wasn't sent", why: "Complice couldn't read it.")
             return
         }
-        let thumbnail = await UIImage(data: jpeg)?.byPreparingThumbnail(ofSize: CGSize(width: 320, height: 320))
+        let thumbnail = await PlatformImage.thumbnail(jpeg, side: 320)
         changeUpload(upload.id) {
             $0.jpeg = jpeg
             $0.thumbnail = thumbnail
@@ -742,7 +742,7 @@ final class AppModel {
         else { return }
         fetchingBackdrop = newest.id
         defer { fetchingBackdrop = nil }
-        let image: UIImage
+        let image: PlatformImage
         if let cached = previews[newest.id] {
             image = cached
         } else {
@@ -812,7 +812,7 @@ final class AppModel {
     /// The server deletes the photo as it hands it over: this works once. The tile and the badge
     /// show it opened from the tap, which never makes it last longer than it would have; if it
     /// didn't reach this phone after all, it's openable again (the refresh after has the last word).
-    func open(_ photo: PhotoInfo) async -> UIImage? {
+    func open(_ photo: PhotoInfo) async -> PlatformImage? {
         let marked = photo.openedAt == nil
         if marked, let i = thread.firstIndex(where: { $0.id == photo.id }), thread[i].openedAt == nil {
             withAnimation(Self.motion) {
@@ -839,11 +839,10 @@ final class AppModel {
         }
     }
 
-    /// The photo decoded off the main thread. A plain `UIImage(data:)` decodes the JPEG on the
+    /// The photo decoded off the main thread. A plain `PlatformImage(data:)` decodes the JPEG on the
     /// main thread the first time it's drawn, which stalled the viewer as it opened.
-    func decoded(_ data: Data) async -> UIImage? {
-        guard let image = UIImage(data: data) else { return nil }
-        return await image.byPreparingForDisplay() ?? image
+    func decoded(_ data: Data) async -> PlatformImage? {
+        await PlatformImage.decodedForDisplay(data)
     }
 
     private static func isOffline(_ error: Error) -> Bool {
@@ -856,13 +855,5 @@ final class AppModel {
             return "Can't reach Complice. Check your internet connection."
         }
         return error.localizedDescription
-    }
-}
-
-struct SettingsButton: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        Button { model.showSettings = true } label: { Label("Settings", image: "ph.gear-six") }
     }
 }
