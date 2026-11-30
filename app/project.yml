@@ -3,11 +3,12 @@ options:
   bundleIdPrefix: com.tchardonnens
   deploymentTarget:
     iOS: "17.0"
+    macOS: "14.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.75" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.77" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -19,6 +20,9 @@ packages:
     exactVersion: 0.108.7
   LibSignalFfi:
     path: Packages/LibSignalFfi
+  # The same library for the Mac app, built once on the Mac by tools/build-libsignal-mac.sh.
+  LibSignalFfiMac:
+    path: Packages/LibSignalFfiMac
 targets:
   Complice:
     type: application
@@ -138,6 +142,45 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.notify
+  # Complice for Mac: a native SwiftUI app with the iPhone app's model (Core) and encryption
+  # (Shared). It links to the iPhone as a second device, as Signal Desktop does.
+  CompliceMac:
+    type: application
+    platform: macOS
+    sources: [CompliceMac, Core, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfiMac
+    entitlements:
+      path: CompliceMac/CompliceMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true # Nearby: straight to the partner's phone
+        com.apple.security.device.bluetooth: true
+        com.apple.security.files.user-selected.read-only: true # Choose Photo…
+        com.apple.security.personal-information.photos-library: true
+        com.apple.developer.aps-environment: development
+    info:
+      path: CompliceMac/Info.plist
+      properties:
+        CFBundleDisplayName: Complice
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        LSApplicationCategoryType: public.app-category.social-networking
+        NSPhotoLibraryAddUsageDescription: Complice saves a Play Mood photo to your library when its sender allows it.
+        NSLocalNetworkUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
+        NSBluetoothAlwaysUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
+        NSBonjourServices: [_complice-near._tcp, _complice-near._udp]
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        # The iPhone app's bundle id: one app on both (universal purchase), and the server's push topic fits both.
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
+        PRODUCT_NAME: Complice
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+        ARCHS: arm64 # tools/build-libsignal-mac.sh builds for Apple silicon
   # Both people end to end against a real server: COMPLICE_TEST_SERVER=http://127.0.0.1:PORT
   CompliceTests:
     type: bundle.unit-test
@@ -150,6 +193,10 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
 schemes:
+  CompliceMac:
+    build:
+      targets:
+        CompliceMac: all
   Complice:
     build:
       targets:

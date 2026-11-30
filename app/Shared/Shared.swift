@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 /// Compiled into both the app and the widget. Settings live in the App Group so the widget can read them.
 let sharedDefaults = UserDefaults(suiteName: "group.com.tchardonnens.complice")!
 
+let defaultServer = "https://complice.thomascdnns.com"
+/// Where the server lived while it was reachable only over Tailscale; saved settings move off it.
+let tailnetServer = "https://complice.taild63b70.ts.net"
+
 struct Mood: Codable, Equatable {
     let from: String
     let mood: String
@@ -166,6 +170,20 @@ struct Envelope: Decodable {
     let at: Date
     let kind: UInt8
     let body: String
+    /// The sender's device: 1 for their phone, 2 and up for a linked device such as a Mac. An older
+    /// server leaves it out: then it's their phone.
+    var device: UInt32? = nil
+}
+
+/// One device in the couple, as the server lists it in /sync. Each person has a phone (device 1)
+/// and maybe linked devices; a message goes to each of them, encrypted for each.
+struct DeviceRef: Codable, Equatable, Hashable {
+    let name: String
+    let device: UInt32
+    /// What its owner called it when linking, such as "Thomas's MacBook Air"; "" for a phone.
+    var label: String? = nil
+    /// It has published its keys: until then nothing can be encrypted for it.
+    var ready: Bool? = nil
 }
 
 /// Play Mood for the couple: "off", "requested" (by someone), or "on" (since).
@@ -293,17 +311,29 @@ enum API {
     }
 
     /// `id`: a message's own id, so it can be taken back while it waits (`unsendEnvelope`).
-    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil) async throws {
-        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String? }
+    /// `to` and `device`: one device of the couple (left out: the partner's phone, as older builds
+    /// send). Only an app that got a device list from the server passes them.
+    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil, to: DeviceRef? = nil) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String?; let to: String?; let device: UInt32? }
         var req = try request(url("inbox"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id))
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id, to: to?.name, device: to?.device))
         _ = try await fetch(req)
     }
 
     /// Takes my message back from the partner's inbox; fails (404) once their phone has it.
-    static func unsendEnvelope(_ id: String) async throws { _ = try await call("inbox/\(id)", method: "DELETE") }
+    /// `copies`: how many of their devices it went to; it comes back only while all still wait.
+    static func unsendEnvelope(_ id: String, copies: Int? = nil) async throws {
+        _ = try await call("inbox/\(id)", method: "DELETE", extra: copies.map { [URLQueryItem(name: "copies", value: String($0))] } ?? [])
+    }
+
+    /// One device's Signal keys, with one of its one-time prekeys. 404 from an older server.
+    static func deviceKeys(_ device: DeviceRef) async throws -> PartnerKeys {
+        try decoder.decode(PartnerKeys.self, from: try await call("keys/device", extra: [
+            URLQueryItem(name: "name", value: device.name), URLQueryItem(name: "device", value: String(device.device)),
+        ]))
+    }
 
     /// Deletes my photo while it's unopened; fails (404) once it was opened.
     static func unsendPhoto(_ id: String) async throws { _ = try await call("photos/\(id)", method: "DELETE") }
@@ -384,6 +414,53 @@ enum API {
         try check(try await URLSession.shared.data(for: req))
     }
 
+    // MARK: Linking a device (a Mac) to my phone
+
+    /// A one-time code, good for 10 minutes, that links a new device to this phone.
+    static func link() async throws -> String {
+        struct Link: Decodable { let code: String }
+        return try decoder.decode(Link.self, from: try await call("link", method: "POST")).code
+    }
+
+    /// Leaves the sealed provisioning message where the new device is waiting for it.
+    static func putProvision(id: String, body: String) async throws {
+        var req = try request(url("provision/\(id)"))
+        req.httpMethod = "PUT"
+        req.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(body.utf8)
+        _ = try await fetch(req)
+    }
+
+    /// On the new device, unsigned (the server doesn't know it yet): the phone's sealed message,
+    /// or nil while it isn't there.
+    static func takeProvision(id: String, server: String) async throws -> String? {
+        guard let base = URL(string: server.trimmingCharacters(in: .whitespaces)), base.scheme != nil else {
+            throw Failure(errorDescription: "That server address doesn't look right.")
+        }
+        let result = try await URLSession.shared.data(for: URLRequest(url: base.appending(path: "provision/\(id)")))
+        if (result.1 as? HTTPURLResponse)?.statusCode == 404 { return nil }
+        try check(result)
+        return String(data: result.0, encoding: .utf8)
+    }
+
+    /// On the new device: joins my phone with the code it sent, under this device's own key.
+    static func linkJoin(code: String, publicKey: Data, label: String) async throws -> (name: String, device: UInt32) {
+        struct Body: Encodable { let key: String; let label: String }
+        struct Joined: Decodable { let name: String; let device: UInt32 }
+        var req = URLRequest(url: try url("link/join"))
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(code)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Body(key: publicKey.base64EncodedString(), label: label))
+        let result = try await URLSession.shared.data(for: req)
+        try check(result)
+        let joined = try decoder.decode(Joined.self, from: result.0)
+        return (joined.name, joined.device)
+    }
+
+    /// Unlinks one of my linked devices.
+    static func unlink(_ device: UInt32) async throws { _ = try await call("linked/\(device)", method: "DELETE") }
+
     /// A one-time code for my partner's new phone; it replaces their old one.
     static func invite() async throws -> String {
         struct Invite: Decodable { let code: String }
@@ -397,6 +474,9 @@ enum API {
         let thread: [PhotoInfo]
         let play: PlayState
         let prekeys: Int
+        /// This device's number, and every device in the couple; an older server sends neither.
+        let device: UInt32?
+        let devices: [DeviceRef]?
     }
 
     static func sync() async throws -> Sync { try decoder.decode(Sync.self, from: try await call("sync")) }

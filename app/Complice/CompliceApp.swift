@@ -42,6 +42,8 @@ struct MainView: View {
     @AppStorage("lockAfter", store: sharedDefaults) private var lockAfter = 0.0
     @State private var locked = sharedDefaults.bool(forKey: "screenLock")
     @State private var leftAt: Date?
+    /// A Mac's QR code, opened by the Camera: asks before linking it.
+    @State private var linkOffer: Linking.Offer?
 
     var body: some View {
         Group {
@@ -87,6 +89,20 @@ struct MainView: View {
                     .toolbar { Button("Done") { model.showSafetyNumber = false } }
             }
             .environment(model)
+        }
+        .onOpenURL { url in
+            if let offer = Linking.Offer(url: url) { linkOffer = offer }
+        }
+        .confirmationDialog("Link a Mac?", isPresented: Binding(get: { linkOffer != nil }, set: { if !$0 { linkOffer = nil } }), titleVisibility: .visible, presenting: linkOffer) { offer in
+            Button("Link Mac") { Task { await model.link(offer) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Only link a Mac that's in front of you. It will get your messages and photos from now on, and can send as you.")
+        }
+        .alert("Mac Linked", isPresented: Binding(get: { model.linkMessage != nil }, set: { if !$0 { model.linkMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.linkMessage ?? "")
         }
         .alert("Something Went Wrong", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("OK", role: .cancel) {}

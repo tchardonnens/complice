@@ -1,10 +1,6 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-let defaultServer = "https://complice.thomascdnns.com"
-/// Where the server lived while it was reachable only over Tailscale; saved settings move off it.
-let tailnetServer = "https://complice.taild63b70.ts.net"
-
 /// First launch, in the style of Apple's own setup: a welcome, your name, then start a couple or
 /// join one. Pairing happens here, so a wrong code or a name that's taken is said on the spot.
 /// Whoever starts waits on the last screen, with the code to share, until the partner's phone is in.
@@ -432,6 +428,8 @@ struct SettingsView: View {
                     Text("Moods and photos are encrypted on your phone with the Signal Protocol. The server stores them but can't read them.")
                 }
 
+                LinkedDevicesSection()
+
                 Section {
                     Button("Open Notification Settings") {
                         openURL(URL(string: UIApplication.openNotificationSettingsURLString)!)
@@ -631,5 +629,35 @@ struct SettingsButton: View {
 
     var body: some View {
         Button { model.showSettings = true } label: { Label("Settings", image: "ph.gear-six") }
+    }
+}
+
+/// My Mac (or other linked devices): each gets every message too. Linking starts on the Mac, which
+/// shows a QR code for this iPhone's Camera.
+struct LinkedDevicesSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var unlinking: DeviceRef?
+
+    var body: some View {
+        Section {
+            ForEach(model.linkedDevices, id: \.self) { device in
+                LabeledContent((device.label ?? "").isEmpty ? "Mac" : device.label ?? "Mac") {
+                    Button("Unlink", role: .destructive) { unlinking = device }
+                        .buttonStyle(.borderless)
+                }
+            }
+            if model.linkedDevices.isEmpty {
+                Text("No Mac linked").foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Linked Devices")
+        } footer: {
+            Text("To use Complice on your Mac, open it there and point this iPhone's Camera at the code it shows. Your Mac gets your messages from then on, with the same safety number.")
+        }
+        .confirmationDialog("Unlink this device?", isPresented: Binding(get: { unlinking != nil }, set: { if !$0 { unlinking = nil } }), titleVisibility: .visible, presenting: unlinking) { device in
+            Button("Unlink", role: .destructive) { Task { await model.unlink(device) } }
+        } message: { _ in
+            Text("It stops getting your messages, and has to be linked again to use Complice.")
+        }
     }
 }

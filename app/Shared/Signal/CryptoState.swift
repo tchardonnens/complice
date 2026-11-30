@@ -30,10 +30,20 @@ struct CryptoState: Codable, Equatable {
     var partnerMood: Mood?
     /// The key that signs this phone's requests to the server; nil until first used.
     var device: DeviceKey?
+    /// This device's number in its person's devices: nil or 1 for the phone, 2 and up for a linked one.
+    var deviceId: UInt32? = nil
+    /// Sessions with every device but the partner's phone (that one stays in `session`, where older
+    /// builds keep it), keyed "name.device".
+    var sessions: [String: Data]? = nil
+    /// Every device in the couple, from the server's last /sync; nil while the server doesn't know
+    /// about devices, and then everything goes to the partner's phone only, as before.
+    var devices: [DeviceRef]? = nil
 
     /// A new identity, signed prekey and Kyber prekey: this phone's long-term Signal keys.
-    static func generate() throws -> CryptoState {
-        let identity = IdentityKeyPair.generate()
+    static func generate() throws -> CryptoState { try generate(identity: IdentityKeyPair.generate()) }
+
+    /// A linked device's keys: its phone's identity, with its own prekeys and registration id.
+    static func generate(identity: IdentityKeyPair) throws -> CryptoState {
         let signed = PrivateKey.generate()
         let kyber = KEMKeyPair.generate()
         let now = UInt64(Date().timeIntervalSince1970 * 1000)
@@ -79,29 +89,42 @@ struct DeviceKey: Codable, Equatable {
     var paired = false
 }
 
-/// libsignal's store protocols over a `CryptoState`. Complice has exactly one partner and one
-/// device each, so the session and trusted identity are single values, not maps by address.
+/// libsignal's store protocols over a `CryptoState`. Complice has exactly one partner. Each person
+/// has a phone (device 1) and maybe linked devices, which all share that person's identity key: so
+/// the partner's identity is one value, and my own other devices are trusted only with my own key.
 final class StateStore: IdentityKeyStore, PreKeyStore, SignedPreKeyStore, KyberPreKeyStore, SessionStore {
     var state: CryptoState
+    /// My name in the couple: addresses with it are my own other devices.
+    let localName: String
 
-    init(_ state: CryptoState) { self.state = state }
+    init(_ state: CryptoState, localName: String = sharedDefaults.string(forKey: "name") ?? "") {
+        self.state = state
+        self.localName = localName
+    }
+
+    private func isMine(_ address: ProtocolAddress) -> Bool { !localName.isEmpty && address.name == localName }
+    private func ownIdentity() throws -> IdentityKey { try IdentityKeyPair(bytes: state.identity).identityKey }
 
     func identityKeyPair(context: StoreContext) throws -> IdentityKeyPair { try IdentityKeyPair(bytes: state.identity) }
     func localRegistrationId(context: StoreContext) throws -> UInt32 { state.registrationId }
 
     func saveIdentity(_ identity: IdentityKey, for address: ProtocolAddress, context: StoreContext) throws -> IdentityChange {
+        if isMine(address) { return .newOrUnchanged }
         let new = identity.serialize()
         defer { state.partnerIdentity = new }
         return state.partnerIdentity == nil || state.partnerIdentity == new ? .newOrUnchanged : .replacedExisting
     }
 
-    /// Trust on first use; after that only the same key, until the user accepts a new one.
+    /// Trust on first use; after that only the same key, until the user accepts a new one. My own
+    /// other devices only with my own identity.
     func isTrustedIdentity(_ identity: IdentityKey, for address: ProtocolAddress, direction: Direction, context: StoreContext) throws -> Bool {
-        state.partnerIdentity.map { $0 == identity.serialize() } ?? true
+        if isMine(address) { return identity.serialize() == (try ownIdentity().serialize()) }
+        return state.partnerIdentity.map { $0 == identity.serialize() } ?? true
     }
 
     func identity(for address: ProtocolAddress, context: StoreContext) throws -> IdentityKey? {
-        try state.partnerIdentity.map { try IdentityKey(bytes: $0) }
+        if isMine(address) { return try ownIdentity() }
+        return try state.partnerIdentity.map { try IdentityKey(bytes: $0) }
     }
 
     func loadPreKey(id: UInt32, context: StoreContext) throws -> PreKeyRecord {
@@ -134,11 +157,24 @@ final class StateStore: IdentityKeyStore, PreKeyStore, SignedPreKeyStore, KyberP
         state.kyberBaseKeysSeen[slot, default: []].append(key)
     }
 
+    /// The partner's phone: its session lives in `session`, as older builds expect.
+    private func isPartnerPhone(_ address: ProtocolAddress) -> Bool { address.deviceId == 1 && !isMine(address) }
+    static func sessionKey(_ address: ProtocolAddress) -> String { "\(address.name).\(address.deviceId)" }
+
     func loadSession(for address: ProtocolAddress, context: StoreContext) throws -> SessionRecord? {
-        try state.session.map { try SessionRecord(bytes: $0) }
+        let data = isPartnerPhone(address) ? state.session : state.sessions?[Self.sessionKey(address)]
+        return try data.map { try SessionRecord(bytes: $0) }
     }
     func loadExistingSessions(for addresses: [ProtocolAddress], context: StoreContext) throws -> [SessionRecord] {
         try addresses.compactMap { try loadSession(for: $0, context: context) }
     }
-    func storeSession(_ record: SessionRecord, for address: ProtocolAddress, context: StoreContext) throws { state.session = record.serialize() }
+    func storeSession(_ record: SessionRecord, for address: ProtocolAddress, context: StoreContext) throws {
+        if isPartnerPhone(address) {
+            state.session = record.serialize()
+        } else {
+            var all = state.sessions ?? [:]
+            all[Self.sessionKey(address)] = record.serialize()
+            state.sessions = all
+        }
+    }
 }

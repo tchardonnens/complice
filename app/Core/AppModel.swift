@@ -166,6 +166,7 @@ final class AppModel {
         do {
             try await SecureChannel.pairIfNeeded() // every other request is signed by the paired key
             let sync = try await API.sync()
+            try SecureChannel.updateDevices(sync.devices, you: sync.device)
             try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
             try await SecureChannel.receive(sync.inbox, sendingReceipts: false) { [weak self] reading in
                 self?.setReading(reading)
@@ -509,6 +510,35 @@ final class AppModel {
             }
             fail("Your mood wasn't shared", error, retry: { [weak self] in await self?.sendMood(emoji, note: note) })
         }
+    }
+
+    // MARK: Linked devices
+
+    /// My linked devices (a Mac), as the server last listed them.
+    var linkedDevices: [DeviceRef] {
+        _ = security // re-read after each refresh
+        return SecureChannel.myLinkedDevices()
+    }
+
+    /// Links the Mac whose QR code the Camera opened; the alert says how it went.
+    func link(_ offer: Linking.Offer) async {
+        do {
+            try await Linking.approve(offer)
+            linkMessage = "Your Mac is setting up. Messages from now on reach it too."
+        } catch let error as API.Failure where error.status == 404 {
+            alert = "Complice's server needs an update before you can link a Mac."
+        } catch {
+            alert = describe(error)
+        }
+        await refresh()
+    }
+
+    /// Said once a Mac has been linked.
+    var linkMessage: String?
+
+    func unlink(_ device: DeviceRef) async {
+        do { try await API.unlink(device.device) } catch { alert = describe(error) }
+        await refresh()
     }
 
     /// A one-time code for the partner's new phone, or nil (with an alert) if the server said no.

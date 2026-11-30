@@ -14,6 +14,38 @@ enum Payload: Codable {
     case catchUp(ids: [String])
     /// The sender's reaction to a message; nil takes it back. Older builds can't read it and drop it.
     case reaction(id: String, emoji: String?)
+
+    // Only between my own devices (my phone and a linked Mac), to stay in step. A device on an
+    // older build drops them: it just doesn't mirror that change.
+
+    /// A message I sent from my other device.
+    case sent(ChatMessage)
+    /// The partner's messages I saw on my other device: they start vanishing here too.
+    case seenElsewhere(ids: [String])
+    /// My reaction on my other device; nil took it back.
+    case reactedElsewhere(id: String, emoji: String?)
+    /// A message I took back from my other device.
+    case unsentElsewhere(id: String)
+    /// The partner's receipt as my other device got it, in case the partner's build sent it only there.
+    case receiptElsewhere(kind: ReceiptKind, ids: [String])
+
+    /// What my other devices get when I send this to the partner; nil when they need nothing.
+    var forMyOtherDevices: Payload? {
+        switch self {
+        case .message(let message): .sent(message)
+        case .reaction(let id, let emoji): .reactedElsewhere(id: id, emoji: emoji)
+        case .receipt(kind: .seen, ids: let ids): .seenElsewhere(ids: ids)
+        default: nil
+        }
+    }
+
+    /// Payloads only my own devices send; one from the partner is ignored.
+    var isBetweenMyDevices: Bool {
+        switch self {
+        case .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere: true
+        default: false
+        }
+    }
 }
 
 enum ChannelError: LocalizedError {
@@ -114,6 +146,47 @@ enum SecureChannel {
         conversation.forget()
     }
 
+    // MARK: Linking a device
+
+    /// What this phone hands a device it links: who I am, my identity key pair, and the partner as
+    /// this phone trusts them. It travels sealed to the new device's key (see `Linking`).
+    static func provision(code: String) throws -> Linking.Provision {
+        try crypto.read { state in
+            Linking.Provision(name: myName, server: sharedDefaults.string(forKey: "server") ?? defaultServer,
+                              identity: state.identity, partnerName: state.partnerName,
+                              partnerIdentity: state.partnerIdentity, verified: state.verified, code: code)
+        }
+    }
+
+    /// On the new device: starts its encryption state from the phone's identity (so the safety
+    /// number stays the same), joins as a linked device, and publishes its own keys.
+    static func adopt(_ provision: Linking.Provision, label: String) async throws {
+        try reset()
+        sharedDefaults.set(provision.name, forKey: "name")
+        sharedDefaults.set(provision.server, forKey: "server")
+        var fresh = try CryptoState.generate(identity: try IdentityKeyPair(bytes: provision.identity))
+        fresh.partnerName = provision.partnerName
+        fresh.partnerIdentity = provision.partnerIdentity
+        fresh.verified = provision.verified
+        try crypto.change { $0 = fresh }
+        let key = try deviceKey()
+        let joined = try await API.linkJoin(code: provision.code, publicKey: key.publicKey.rawRepresentation, label: label)
+        try withState { store in
+            store.state.deviceId = joined.device
+            store.state.device?.paired = true
+        }
+        try await publishKeys()
+    }
+
+    /// My own other devices that are linked (on the phone: the Mac), from the last /sync.
+    static func myLinkedDevices() -> [DeviceRef] {
+        guard let known = try? crypto.read({ ($0.devices, $0.deviceId ?? 1) }), let devices = known.0 else { return [] }
+        return devices.filter { $0.name == myName && $0.device != known.1 }
+    }
+
+    /// This device's number: 1 for a phone, 2 and up for a linked device.
+    static var deviceNumber: UInt32 { ((try? crypto.read { $0.deviceId }) ?? nil) ?? 1 }
+
     // MARK: Keys
 
     /// Pairs if needed, publishes this phone's public keys once, and tops up one-time prekeys
@@ -148,7 +221,109 @@ enum SecureChannel {
 
     // MARK: Sending
 
+    /// Sends to the partner, and mirrors what my other devices need to them. With a device list
+    /// from the server, each device gets its own copy; without one (an older server, or nobody has
+    /// linked a device), only the partner's phone, as before.
     static func send(_ payload: Payload) async throws {
+        let (devices, me) = try crypto.read { ($0.devices, $0.deviceId ?? 1) }
+        guard let devices, me != 1 || devices.contains(where: { $0.device != 1 }) else {
+            return try await sendToPartnerPhone(payload)
+        }
+        let plaintext = try JSONEncoder().encode(payload)
+        var messageID: String?
+        if case .message(let message) = payload { messageID = message.id }
+        let theirs = devices.filter { $0.name != myName && $0.ready != false }.sorted { $0.device < $1.device }
+        guard let phone = theirs.first, phone.device == 1 else { throw ChannelError.partnerNotReady }
+        // Their phone must have it, as always; their other devices get it if they can.
+        try await deliver(plaintext, to: phone, id: messageID, message: messageID != nil)
+        for device in theirs.dropFirst() {
+            do { try await deliver(plaintext, to: device, id: messageID, message: messageID != nil) } catch { print("not delivered to \(device): \(error)") }
+        }
+        if let mirror = payload.forMyOtherDevices { await sendToMyOtherDevices(mirror, id: messageID) }
+    }
+
+    /// Sends to my own other devices only, as far as each can be reached.
+    static func sendToMyOtherDevices(_ payload: Payload, id: String? = nil) async {
+        guard let known = try? crypto.read({ ($0.devices, $0.deviceId ?? 1) }), let devices = known.0,
+              let plaintext = try? JSONEncoder().encode(payload) else { return }
+        let me = known.1
+        for device in devices where device.name == myName && device.device != me && device.ready != false {
+            do { try await deliver(plaintext, to: device, id: id, message: false) } catch { print("not mirrored to \(device): \(error)") }
+        }
+    }
+
+    /// Encrypts for one device (starting a session with it first if there's none) and sends it:
+    /// straight to the partner's phone when it's nearby, else through the server.
+    private static func deliver(_ plaintext: Data, to device: DeviceRef, id: String?, message: Bool) async throws {
+        let address = try ProtocolAddress(name: device.name, deviceId: device.device)
+        if try withState({ try $0.loadSession(for: address, context: context) == nil }) {
+            try await startSession(with: device)
+        }
+        let (kind, body): (UInt8, Data) = try withState { store in
+            if device.name != myName, store.state.pendingIdentity != nil { throw ChannelError.identityChanged(partner: store.state.partnerName ?? "Your partner") }
+            let message = try signalEncrypt(message: plaintext, for: address, localAddress: try localAddress(store), sessionStore: store, identityStore: store, context: context)
+            return (message.messageType.rawValue, message.serialize())
+        }
+        if device.name != myName, device.device == 1, let direct, await direct(kind, body.base64EncodedString()) { return }
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: message, id: id, to: device)
+    }
+
+    /// Fetches one device's bundle (using up one of its one-time prekeys) and runs PQXDH with it.
+    private static func startSession(with device: DeviceRef) async throws {
+        let keys: PartnerKeys
+        do {
+            keys = try await API.deviceKeys(device)
+        } catch let error as API.Failure where error.status == 404 {
+            throw ChannelError.partnerNotReady
+        }
+        try withState { store in
+            let address = try ProtocolAddress(name: device.name, deviceId: device.device)
+            guard try store.loadSession(for: address, context: context) == nil else { return } // another process got there first
+            if device.name != myName { store.state.partnerName = keys.name }
+            let identity = try IdentityKey(bytes: Data(base64Encoded: keys.bundle.identityKey) ?? Data())
+            do {
+                try processPreKeyBundle(try preKeyBundle(keys.bundle, identity: identity, deviceId: device.device), for: address, ourAddress: try localAddress(store), sessionStore: store, identityStore: store, context: context)
+            } catch SignalError.untrustedIdentity where device.name != myName {
+                store.state.pendingIdentity = identity.serialize()
+                throw ChannelError.identityChanged(partner: keys.name)
+            }
+        }
+    }
+
+    private static func preKeyBundle(_ b: KeyBundle, identity: IdentityKey, deviceId: UInt32) throws -> PreKeyBundle {
+        let decode = { (s: String) in Data(base64Encoded: s) ?? Data() }
+        if let oneTime = b.prekeys.first {
+            return try PreKeyBundle(
+                registrationId: b.registrationId, deviceId: deviceId,
+                prekeyId: oneTime.id, prekey: try PublicKey(decode(oneTime.key)),
+                signedPrekeyId: b.signedPrekey.id, signedPrekey: try PublicKey(decode(b.signedPrekey.key)), signedPrekeySignature: decode(b.signedPrekey.signature),
+                identity: identity,
+                kyberPrekeyId: b.kyberPrekey.id, kyberPrekey: try KEMPublicKey(decode(b.kyberPrekey.key)), kyberPrekeySignature: decode(b.kyberPrekey.signature))
+        }
+        return try PreKeyBundle(
+            registrationId: b.registrationId, deviceId: deviceId,
+            signedPrekeyId: b.signedPrekey.id, signedPrekey: try PublicKey(decode(b.signedPrekey.key)), signedPrekeySignature: decode(b.signedPrekey.signature),
+            identity: identity,
+            kyberPrekeyId: b.kyberPrekey.id, kyberPrekey: try KEMPublicKey(decode(b.kyberPrekey.key)), kyberPrekeySignature: decode(b.kyberPrekey.signature))
+    }
+
+    /// Keeps the server's list of devices (from /sync) and this device's number. nil (an older
+    /// server) keeps sending to the partner's phone only.
+    static func updateDevices(_ devices: [DeviceRef]?, you: UInt32?) throws {
+        try withState { store in
+            store.state.devices = devices
+            if let you { store.state.deviceId = you }
+        }
+    }
+
+    /// How many of the partner's devices a message goes to, for taking it back.
+    static func partnerDeviceCount() -> Int? {
+        guard let devices = try? crypto.read({ $0.devices }) else { return nil }
+        return devices.filter { $0.name != myName && $0.ready != false }.count
+    }
+
+    /// The partner's phone only: how every message went before devices.
+    private static func sendToPartnerPhone(_ payload: Payload) async throws {
         let plaintext = try JSONEncoder().encode(payload)
         if try crypto.read({ $0.session == nil }) {
             try await startSession()
@@ -217,8 +392,9 @@ enum SecureChannel {
         guard !envelopes.isEmpty else { return false }
         await arriving?(true)
         defer { Task { await arriving?(false) } }
-        let (done, changed) = try process(envelopes)
+        let (done, changed, mirrored) = try process(envelopes)
         if !done.isEmpty { try await API.ackInbox(done) }
+        await mirror(mirrored)
         if sendingReceipts { try? await sendReceipts() } // left queued on failure, so the next receive retries
         return changed
     }
@@ -227,24 +403,29 @@ enum SecureChannel {
     /// as the partner. Returns whether anything new arrived.
     static func receiveDirect(_ envelope: Envelope, sendingReceipts: Bool = true) async throws -> Bool {
         guard let partner = try crypto.read({ $0.partnerName }) else { return false }
-        let (_, changed) = try process([Envelope(id: envelope.id, from: partner, at: envelope.at, kind: envelope.kind, body: envelope.body)])
+        let (_, changed, mirrored) = try process([Envelope(id: envelope.id, from: partner, at: envelope.at, kind: envelope.kind, body: envelope.body)])
+        await mirror(mirrored)
         if sendingReceipts { try? await sendReceipts() }
         return changed
     }
 
-    private static func process(_ envelopes: [Envelope]) throws -> (done: [String], changed: Bool) {
+    private static func process(_ envelopes: [Envelope]) throws -> (done: [String], changed: Bool, mirror: [Payload]) {
         try withState { store in
-            var done: [String] = [], changed = false, forConversation: [Payload] = []
+            var done: [String] = [], changed = false, forConversation: [Payload] = [], mirror: [Payload] = []
             for envelope in envelopes {
                 if store.state.processed.contains(envelope.id) { done.append(envelope.id); continue }
-                if store.state.partnerName == nil { store.state.partnerName = envelope.from }
+                let fromMe = envelope.from == myName && !myName.isEmpty
+                if store.state.partnerName == nil, !fromMe { store.state.partnerName = envelope.from }
                 do {
                     let plaintext = try decrypt(envelope, store)
-                    if let payload = try? JSONDecoder().decode(Payload.self, from: plaintext) {
+                    // Between my devices only what keeps them in step; from the partner never that.
+                    if let payload = try? JSONDecoder().decode(Payload.self, from: plaintext), payload.isBetweenMyDevices == fromMe {
                         if !apply(payload, to: &store.state) { forConversation.append(payload) }
+                        // A partner on an older build confirms only to my phone: my other devices hear it from here.
+                        if case .receipt(let kind, let ids) = payload { mirror.append(.receiptElsewhere(kind: kind, ids: ids)) }
                         changed = true
                     }
-                } catch SignalError.untrustedIdentity {
+                } catch SignalError.untrustedIdentity where !fromMe {
                     break // keep this and later messages until the user accepts the new key
                 } catch {
                     print("dropping undecryptable message \(envelope.id): \(error)")
@@ -257,19 +438,25 @@ enum SecureChannel {
             if !forConversation.isEmpty {
                 try conversation.change { c in forConversation.forEach { apply($0, to: &c) } }
             }
-            return (done, changed || store.state.pendingIdentity != nil)
+            return (done, changed || store.state.pendingIdentity != nil, mirror)
         }
+    }
+
+    /// Passes the partner's receipts on to my other devices.
+    private static func mirror(_ payloads: [Payload]) async {
+        for payload in payloads { await sendToMyOtherDevices(payload) }
     }
 
     private static func decrypt(_ envelope: Envelope, _ store: StateStore) throws -> Data {
         let body = Data(base64Encoded: envelope.body) ?? Data()
-        let (me, partner) = try addresses(store, partnerName: envelope.from)
+        let me = try localAddress(store)
+        let partner = try ProtocolAddress(name: envelope.from, deviceId: envelope.device ?? 1)
         if envelope.kind == CiphertextMessage.MessageType.preKey.rawValue {
             let message = try PreKeySignalMessage(bytes: body)
             do {
                 return try signalDecryptPreKey(message: message, from: partner, localAddress: me,
                     sessionStore: store, identityStore: store, preKeyStore: store, signedPreKeyStore: store, kyberPreKeyStore: store, context: context)
-            } catch SignalError.untrustedIdentity(let reason) {
+            } catch SignalError.untrustedIdentity(let reason) where envelope.from != myName {
                 store.state.pendingIdentity = IdentityKey(publicKey: message.identityKey).serialize()
                 throw SignalError.untrustedIdentity(reason)
             }
@@ -282,7 +469,7 @@ enum SecureChannel {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
-        case .message, .receipt, .catchUp, .reaction: return false
+        case .message, .receipt, .catchUp, .reaction, .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere: return false
         }
         return true
     }
@@ -293,6 +480,11 @@ enum SecureChannel {
         case .receipt(let kind, let ids): conversation.apply(kind, ids, now: .now)
         case .catchUp(let ids): conversation.expect(ids, now: .now)
         case .reaction(let id, let emoji): conversation.react(id, mine: false, emoji)
+        case .sent(let message): conversation.addMessage(message)
+        case .seenElsewhere(let ids): conversation.seenElsewhere(ids, now: .now)
+        case .reactedElsewhere(let id, let emoji): conversation.react(id, mine: true, emoji)
+        case .unsentElsewhere(let id): conversation.messages?.removeAll { $0.id == id }
+        case .receiptElsewhere(let kind, let ids): conversation.apply(kind, ids, now: .now)
         case .mood, .photoKey: break
         }
     }
@@ -378,6 +570,7 @@ enum SecureChannel {
             store.state.partnerIdentity = pending
             store.state.pendingIdentity = nil
             store.state.session = nil
+            if let partner = store.state.partnerName { store.state.sessions = store.state.sessions?.filter { !$0.key.hasPrefix(partner + ".") } }
             store.state.verified = false
         }
     }
@@ -428,8 +621,9 @@ enum SecureChannel {
             c.outbox?.removeAll { $0.id == message.id }
             return true
         }
-        if !waiting { try await API.unsendEnvelope(message.id) }
+        if !waiting { try await API.unsendEnvelope(message.id, copies: partnerDeviceCount()) }
         try conversation.change { $0.messages?.removeAll { $0.id == message.id } }
+        await sendToMyOtherDevices(.unsentElsewhere(id: message.id))
     }
 
     /// Keeps my reaction here at once, then sends it through the ratchet; if it can't go, the
@@ -495,7 +689,11 @@ enum SecureChannel {
 
     private static func addresses(_ store: StateStore, partnerName: String? = nil) throws -> (me: ProtocolAddress, partner: ProtocolAddress) {
         guard let partner = partnerName ?? store.state.partnerName else { throw ChannelError.partnerNotReady }
-        return (try ProtocolAddress(name: myName, deviceId: 1), try ProtocolAddress(name: partner, deviceId: 1))
+        return (try localAddress(store), try ProtocolAddress(name: partner, deviceId: 1))
+    }
+
+    private static func localAddress(_ store: StateStore) throws -> ProtocolAddress {
+        try ProtocolAddress(name: myName, deviceId: store.state.deviceId ?? 1)
     }
 }
 
