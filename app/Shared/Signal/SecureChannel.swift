@@ -446,7 +446,7 @@ enum SecureChannel {
 
     /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
     static func resend(_ message: ChatMessage) async throws {
-        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo)))
+        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo, media: message.media)))
     }
 
     /// Marks `seen` as shown on screen and deletes vanished messages; returns what's left.

@@ -32,6 +32,56 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// Kept on this phone only; a reaction travels as its own payload.
     var myReaction: String? = nil
     var theirReaction: String? = nil
+    /// A sticker or GIF instead of text. Older builds don't know this key and show `text`, which
+    /// then says what was sent (see `Media.fallback`).
+    var media: Media? = nil
+
+    /// What the message says in a quote, the reply bar or VoiceOver: the text, or what was sent.
+    var summary: String {
+        switch media?.kind {
+        case Media.gif: "GIF"
+        case Media.sticker: "Sticker"
+        default: text // none, or a kind from a newer build: its text says what it is
+        }
+    }
+
+    /// The sticker or GIF this build can draw; nil for text, or a kind from a newer build.
+    var shownMedia: Media? { media.flatMap { $0.kind == Media.gif || $0.kind == Media.sticker ? $0 : nil } }
+}
+
+/// A sticker or GIF in a message. Its bytes are sealed on the sender's phone with `key` and kept a
+/// week by the server under `id` (`API.uploadMedia`); the key only travels inside the Signal message.
+struct Media: Codable, Equatable {
+    /// "sticker" or "gif". A string, so a kind a later build adds still decodes here.
+    var kind: String
+    var id: String
+    var key: Data
+    /// The size it's drawn at, known before it downloads so nothing jumps when it arrives.
+    var width: Double?
+    var height: Double?
+
+    static let sticker = "sticker", gif = "gif"
+
+    var isGIF: Bool { kind == Self.gif }
+
+    /// The message's text, for builds from before stickers and GIFs.
+    static func fallback(_ kind: String) -> String {
+        "Sent you a \(kind == gif ? "GIF" : "sticker"). Update Complice to see it."
+    }
+}
+
+/// A GIPHY result from the server's /gifs: a small preview for the picker and the GIF to send.
+/// Both are GIPHY addresses that the app fetches through the server (`API.gifFile`).
+struct GIF: Decodable, Identifiable, Equatable {
+    struct Image: Decodable, Equatable {
+        let url: String
+        let width: Double
+        let height: Double
+    }
+    let id: String
+    let title: String
+    let preview: Image
+    let full: Image
 }
 
 /// The reactions offered on a message's menu, Signal's six.
@@ -195,6 +245,40 @@ enum API {
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.httpBody = sealed
         _ = try await fetch(req)
+    }
+
+    // MARK: Stickers and GIFs
+
+    /// Uploads a sticker or GIF sealed on this phone. An older server answers 404.
+    static func uploadMedia(sealed: Data, id: String) async throws {
+        var req = try request(url("media", extra: [URLQueryItem(name: "id", value: id)]))
+        req.httpMethod = "POST"
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.httpBody = sealed
+        _ = try await fetch(req)
+    }
+
+    static func downloadMedia(_ id: String) async throws -> Data {
+        var req = try request(url("media/\(id)"))
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        return try await fetch(req)
+    }
+
+    static func deleteMedia(_ id: String) async throws { _ = try await call("media/\(id)", method: "DELETE") }
+
+    /// GIPHY's GIFs or stickers (`stickers: true`) for `query`, or what's trending when it's empty,
+    /// searched by the server. 503 when the server has no GIPHY key, 404 from an older server.
+    static func searchGIFs(_ query: String, stickers: Bool, offset: Int = 0) async throws -> [GIF] {
+        try decoder.decode([GIF].self, from: try await call("gifs", extra: [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "kind", value: stickers ? "stickers" : "gifs"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]))
+    }
+
+    /// A GIPHY file, fetched by the server so GIPHY never sees this phone.
+    static func gifFile(_ address: String) async throws -> Data {
+        try await call("gifs/file", extra: [URLQueryItem(name: "url", value: address)])
     }
 
     // MARK: Signal key directory and ciphertext inbox (the server can't read either)

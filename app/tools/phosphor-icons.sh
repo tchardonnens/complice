@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 ICONS="bell bell-slash camera check checks download-simple eye eye-slash gear-six hand heart heart-fill
 hourglass image infinity infinity-bold paper-plane-tilt shield-check-fill shield-warning
 shield-warning-fill wifi-slash x chat-circle copy checks-light eye-light eye-slash-light paper-plane-tilt-light
-arrow-clockwise arrow-bend-up-left info trash warning-circle bluetooth smiley plus arrow-circle-up-fill key"
+arrow-clockwise arrow-bend-up-left info trash warning-circle bluetooth smiley plus arrow-circle-up-fill key sticker gif magnifying-glass"
 SRC=$(mktemp -d)
 git -c advice.detachedHead=false clone -q --depth 1 --branch 2.1.0 https://github.com/phosphor-icons/swift "$SRC"
 OUT=Complice/Assets.xcassets/Phosphor
