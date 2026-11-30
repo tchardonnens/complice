@@ -11,6 +11,12 @@
 //! A new photo or message pushes the partner, an opened photo pushes the sender. While an app is
 //! open it holds a WebSocket on /events and refreshes whenever its couple changes.
 //!
+//! A person can link more devices to their phone, such as a Mac (/link, then /link/join). The phone is
+//! device 1; each linked device has its own signing key, Signal prekeys, inbox and push token, and
+//! shares the phone's identity key, so the safety number doesn't change. An app that knows about
+//! devices sends one envelope per device (/inbox with `to` and `device`); an older one reaches only
+//! the partner's phone.
+//!
 //! The server is public, so with SIGNUPS=closed a code it doesn't know starts nothing: nobody can
 //! make up a couple to store files here. Set SIGNUPS=open while a new couple sets up.
 
@@ -133,6 +139,9 @@ struct Envelope {
     /// libsignal's CiphertextMessage type (2 = whisper, 3 = prekey).
     kind: u8,
     body: String,
+    /// The sender's device (1 = their phone). Absent from envelopes queued before devices existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +154,48 @@ struct NewEnvelope {
     /// The sender's own id, so it can take the envelope back while it waits (DELETE /inbox/{id}).
     #[serde(default)]
     id: Option<String>,
+    /// Who it's for: the partner (left out, as older apps do) or the sender's own other device.
+    #[serde(default)]
+    to: Option<String>,
+    /// Which of their devices; left out means their phone (device 1).
+    #[serde(default)]
+    device: Option<u32>,
+}
+
+/// A device linked to a person's phone (device 1, which lives in the older maps of `Store`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Linked {
+    /// Its own Ed25519 public key (base64), which signs its requests.
+    key: String,
+    /// What the person sees in the list of linked devices, such as "Thomas's MacBook Air".
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    bundle: Option<KeyBundle>,
+    #[serde(default)]
+    inbox: Vec<Envelope>,
+    #[serde(default)]
+    push: Option<Device>,
+}
+
+/// A person has their phone and at most this many linked devices.
+const MAX_LINKED: usize = 3;
+/// How long a link code or a provisioning message waits.
+const LINK_TTL: u64 = 10 * 60;
+
+#[derive(Deserialize)]
+struct LinkJoin {
+    /// The new device's Ed25519 public key, base64.
+    key: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct UnsendQuery {
+    /// How many of the partner's devices the sender sent it to: it's taken back only while all of
+    /// those copies still wait. Older apps leave it out (one copy).
+    copies: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +263,9 @@ struct Store {
     keys: HashMap<String, HashMap<String, KeyBundle>>,
     /// couple -> recipient -> ciphertexts waiting for them, oldest first
     inbox: HashMap<String, HashMap<String, Vec<Envelope>>>,
+    /// couple -> name -> device id (2 and up) -> a device linked to that person's phone
+    #[serde(default)]
+    linked: HashMap<String, HashMap<String, BTreeMap<u32, Linked>>>,
 }
 
 struct App {
@@ -227,7 +281,10 @@ struct App {
     apns_topic: String,
     /// (couple, who made it) for every change; each /events socket forwards only its own couple's,
     /// and not its own phone's: that app already knows what it just did.
-    events: broadcast::Sender<(String, String, Event)>,
+    events: broadcast::Sender<(String, String, u32, Event)>,
+    /// Provisioning id -> (sealed message from the phone to the device being linked, expiry).
+    /// In memory only: it lives for minutes, and a restart just means scanning the QR code again.
+    provisions: Mutex<HashMap<String, (String, u64)>>,
     /// False with SIGNUPS=closed: only couple codes already in the store are served.
     signups_open: bool,
     metrics: Metrics,
@@ -272,7 +329,7 @@ async fn main() {
             // shortcut: couples from before pairing are keyed by their code's SHA-256, so that code pairs their
             // two known names once. Delete once every couple has two paired phones.
             for couple in store.keys.keys().filter(|c| store.members.get(*c).is_none_or(|m| m.len() < 2)) {
-                store.invites.entry(couple.clone()).or_insert(Invite { couple: couple.clone(), by: None, expires: None });
+                store.invites.entry(couple.clone()).or_insert(Invite { couple: couple.clone(), by: None, expires: None, link: None });
             }
             store
         }
@@ -288,6 +345,7 @@ async fn main() {
         apns_jwt: Mutex::new(None),
         apns_topic,
         events: broadcast::channel(64).0,
+        provisions: Mutex::new(HashMap::new()),
         signups_open: env::var("SIGNUPS").as_deref() != Ok("closed"),
         metrics: Metrics { started: now(), ..Default::default() },
     });
@@ -314,6 +372,12 @@ async fn main() {
         .route("/photos/{id}", get(download_photo).delete(unsend_photo))
         .route("/photos/{id}/open", post(open_photo))
         .route("/pair", post(pair_phone))
+        .route("/link", post(link))
+        .route("/link/join", post(link_join))
+        .route("/linked", get(linked_devices))
+        .route("/linked/{device}", axum::routing::delete(unlink))
+        .route("/keys/{name}/{device}", get(device_keys))
+        .route("/provision/{id}", get(take_provision).put(put_provision))
         .route("/invite", post(invite))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -408,9 +472,8 @@ async fn send_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     let play = matches!(store.play.get(code), Some(Play::On { .. }));
     store.photos.entry(code.into()).or_default().push(Photo { id: id.clone(), from: from.clone(), at: now(), play, e2e: true, ..Photo::default() });
     app.save(&store).await?;
-    app.changed(code, &member.name);
-    let partners: Vec<Device> = store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| **n != from).map(|(_, d)| d.clone()).collect());
-    app.notify(code, partners, format!("📸 {from} sent you a photo"));
+    app.changed(code, &member.name, member.device);
+    app.notify(code, others(&store, code, &from), format!("📸 {from} sent you a photo"));
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
@@ -423,6 +486,15 @@ async fn register_device(State(app): State<Arc<App>>, Extension(member): Extensi
     let name = member.name.clone();
     let device = Device { token: d.token, sandbox: d.sandbox };
     let mut store = app.store.lock().await;
+    if member.device != 1 {
+        let linked = linked_mut(&mut store, code, &name, member.device).ok_or((StatusCode::NOT_FOUND, "this device was unlinked"))?;
+        if linked.push.as_ref() == Some(&device) {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        linked.push = Some(device);
+        app.save(&store).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let devices = store.devices.entry(code.into()).or_default();
     if devices.get(&name) == Some(&device) {
         return Ok(StatusCode::NO_CONTENT);
@@ -482,9 +554,8 @@ async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     if list[i].opened_at.is_none() {
         mark_opened(list, i, now());
         app.save(&store).await?;
-        app.changed(code, &member.name);
-        let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
-        app.notify(code, sender_device.into_iter().collect(), format!("👀 {} opened your photo", me));
+        app.changed(code, &member.name, member.device);
+        app.notify(code, pushes(&store, code, &sender), format!("👀 {} opened your photo", me));
     }
     if !replayable {
         let _ = fs::remove_file(&path);
@@ -502,16 +573,27 @@ async fn publish_keys(State(app): State<Arc<App>>, Extension(member): Extension<
     check_bundle(&bundle)?;
     let me = me.to_string();
     let mut store = app.store.lock().await;
+    if member.device != 1 {
+        // A linked device speaks as its person: same identity, so the partner's safety number holds.
+        let phone = store.keys.get(code).and_then(|k| k.get(&me)).map(|b| b.identity_key.clone());
+        if phone.is_some_and(|k| k != bundle.identity_key) {
+            return Err((StatusCode::CONFLICT, "a linked device must use its phone's identity key"));
+        }
+        linked_mut(&mut store, code, &me, member.device).ok_or((StatusCode::NOT_FOUND, "this device was unlinked"))?.bundle = Some(bundle);
+        app.save(&store).await?;
+        app.changed(code, &member.name, member.device);
+        return Ok(StatusCode::NO_CONTENT);
+    }
     store.keys.entry(code.into()).or_default().insert(me, bundle);
     app.save(&store).await?;
-    app.changed(code, &member.name);
+    app.changed(code, &member.name, member.device);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_prekeys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(more): Json<Vec<OneTimeKey>>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
-    let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(me)).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
+    let bundle = bundle_mut(&mut store, code, me, member.device).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
     bundle.prekeys.extend(more);
     let excess = bundle.prekeys.len().saturating_sub(MAX_PREKEYS);
     bundle.prekeys.drain(..excess);
@@ -535,7 +617,7 @@ async fn partner_keys(State(app): State<Arc<App>>, Extension(member): Extension<
 async fn key_count(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
-    let mine = store.keys.get(code).and_then(|k| k.get(me));
+    let mine = bundle_of(&store, code, me, member.device);
     Ok(Json(json!({ "published": mine.is_some(), "prekeys": mine.map_or(0, |b| b.prekeys.len()) })))
 }
 
@@ -546,30 +628,51 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
         return Err((StatusCode::BAD_REQUEST, "malformed message"));
     }
     let mut store = app.store.lock().await;
-    let to = partner_name(&store, code, &from).ok_or((StatusCode::CONFLICT, "your partner hasn't joined yet"))?;
-    let queue = store.inbox.entry(code.into()).or_default().entry(to).or_default();
+    let to = match e.to {
+        Some(to) if to == from || partner_name(&store, code, &from).as_ref() == Some(&to) => to,
+        Some(_) => return Err((StatusCode::NOT_FOUND, "no such person in this couple")),
+        None => partner_name(&store, code, &from).ok_or((StatusCode::CONFLICT, "your partner hasn't joined yet"))?,
+    };
+    let device = e.device.unwrap_or(1);
+    if to == from && device == member.device {
+        return Err((StatusCode::BAD_REQUEST, "a device doesn't send to itself"));
+    }
+    let queue = inbox_mut(&mut store, code, &to, device).ok_or((StatusCode::NOT_FOUND, "no such device: it was unlinked"))?;
     if queue.len() >= MAX_QUEUE {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "your partner's inbox is full"));
     }
     // An id that isn't valid only means the envelope can't be taken back: it's still delivered.
     let id = e.id.filter(|id| valid_id(id)).unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body });
+    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device) });
     app.save(&store).await?;
-    app.changed(code, &member.name);
-    if e.message {
-        app.notify(code, others(&store, code, &from), format!("💬 {from} sent you a message"));
+    app.changed(code, &member.name, member.device);
+    // Only the device it's for: an app that sends to every device would otherwise push each one N times.
+    if e.message && to != from {
+        app.notify(code, device_push(&store, code, &to, device).into_iter().collect(), format!("💬 {from} sent you a message"));
     }
     Ok(StatusCode::CREATED)
 }
 
 /// Takes back my envelope while it still waits in my partner's inbox. 404 once their phone has it.
-async fn unsend_envelope(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
+async fn unsend_envelope(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(UnsendQuery { copies }): Query<UnsendQuery>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
     let to = partner_name(&store, code, me).ok_or((StatusCode::NOT_FOUND, "no partner"))?;
-    let queue = store.inbox.get_mut(code).and_then(|i| i.get_mut(&to)).ok_or((StatusCode::NOT_FOUND, "already delivered"))?;
-    if !take_back(queue, &id, me) {
+    let waiting = device_ids(&store, code, &to)
+        .into_iter()
+        .filter(|d| inbox_of(&store, code, &to, *d).is_some_and(|q| q.iter().any(|e| e.id == id && e.from == me)))
+        .count();
+    // One of their devices already has it: it can't be taken back any more.
+    if waiting == 0 || waiting < copies.unwrap_or(1) {
         return Err((StatusCode::NOT_FOUND, "already delivered"));
+    }
+    // Every waiting copy goes: the partner's, and the one for my own other devices.
+    for name in [to, me.to_string()] {
+        for device in device_ids(&store, code, &name) {
+            if let Some(queue) = inbox_mut(&mut store, code, &name, device) {
+                take_back(queue, &id, me);
+            }
+        }
     }
     app.save(&store).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -588,7 +691,7 @@ async fn unsend_photo(State(app): State<Arc<App>>, Extension(member): Extension<
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
     let _ = fs::remove_file(app.photo_path(&id));
     app.save(&store).await?;
-    app.changed(code, me);
+    app.changed(code, me, member.device);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -608,14 +711,14 @@ fn valid_id(id: &str) -> bool {
 async fn read_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Envelope>>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
-    Ok(Json(store.inbox.get(code).and_then(|i| i.get(me)).cloned().unwrap_or_default()))
+    Ok(Json(inbox_of(&store, code, me, member.device).cloned().unwrap_or_default()))
 }
 
 /// Deletes the ciphertexts I've processed. Acknowledging an id twice is harmless.
 async fn ack_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(Ack { ids }): Json<Ack>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let mut store = app.store.lock().await;
-    if let Some(queue) = store.inbox.get_mut(code).and_then(|i| i.get_mut(me)) {
+    if let Some(queue) = inbox_mut(&mut store, code, me, member.device) {
         queue.retain(|e| !ids.contains(&e.id));
         app.save(&store).await?;
     }
@@ -629,10 +732,12 @@ async fn sync(State(app): State<Arc<App>>, Extension(member): Extension<Member>)
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let store = app.store.lock().await;
     Json(json!({
-        "inbox": store.inbox.get(code).and_then(|i| i.get(me)).cloned().unwrap_or_default(),
+        "inbox": inbox_of(&store, code, me, member.device).cloned().unwrap_or_default(),
         "thread": store.photos.get(code).cloned().unwrap_or_default(),
         "play": store.play.get(code).cloned().unwrap_or_default(),
-        "prekeys": store.keys.get(code).and_then(|k| k.get(me)).map_or(0, |b| b.prekeys.len()),
+        "prekeys": bundle_of(&store, code, me, member.device).map_or(0, |b| b.prekeys.len()),
+        // Which device this is, so an app that knows about devices can tell; older apps ignore it.
+        "device": member.device,
     }))
 }
 
@@ -660,7 +765,7 @@ async fn start_play(State(app): State<Arc<App>>, Extension(member): Extension<Me
         PlayChange::Unchanged => return Ok(Json(state)),
     };
     app.save(&store).await?;
-    app.changed(code, &member.name);
+    app.changed(code, &member.name, member.device);
     app.notify(code, others(&store, code, &me), body);
     Ok(Json(state))
 }
@@ -682,7 +787,7 @@ async fn stop_play(State(app): State<Arc<App>>, Extension(member): Extension<Mem
     for id in gone {
         let _ = fs::remove_file(app.photo_path(&id));
     }
-    app.changed(code, &member.name);
+    app.changed(code, &member.name, member.device);
     if let Some(body) = body {
         app.notify(code, others(&store, code, &me), body);
     }
@@ -705,9 +810,8 @@ async fn request_save(State(app): State<Arc<App>>, Extension(member): Extension<
     photo.save = Save::Requested;
     let sender = photo.from.clone();
     app.save(&store).await?;
-    app.changed(code, &member.name);
-    let sender_device = store.devices.get(code).and_then(|d| d.get(&sender)).cloned();
-    app.notify(code, sender_device.into_iter().collect(), format!("💾 {me} asks to save your photo"));
+    app.changed(code, &member.name, member.device);
+    app.notify(code, pushes(&store, code, &sender), format!("💾 {me} asks to save your photo"));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -722,7 +826,7 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
     }
     photo.save = if allow { Save::Approved } else { Save::Denied };
     app.save(&store).await?;
-    app.changed(code, &member.name);
+    app.changed(code, &member.name, member.device);
     let body = if allow { format!("💾 {me} lets you save the photo") } else { format!("{me} would rather you didn't save the photo") };
     app.notify(code, others(&store, code, &me), body);
     Ok(StatusCode::NO_CONTENT)
@@ -731,11 +835,11 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
 /// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
 /// the app refreshes. Frames carry no content; the app fetches it through the normal endpoints.
 async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
-    let (code, me) = (member.couple.clone(), member.name.clone());
+    let (code, me, device) = (member.couple.clone(), member.name.clone(), member.device);
     let rx = app.events.subscribe();
     Ok(ws.on_upgrade(move |socket| async move {
         app.metrics.sockets.fetch_add(1, Ordering::Relaxed);
-        forward_changes(socket, rx, &app, code, me).await;
+        forward_changes(socket, rx, &app, code, me, device).await;
         app.metrics.sockets.fetch_sub(1, Ordering::Relaxed);
     }))
 }
@@ -768,15 +872,15 @@ fn typing_frame(text: &str) -> Option<bool> {
     }
 }
 
-async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String, Event)>, app: &App, code: String, me: String) {
+async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String, u32, Event)>, app: &App, code: String, me: String, device: u32) {
     // Pings keep idle proxies (Cloudflare cuts WebSockets silent for 100 s) from dropping the connection and reveal dead clients.
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     let mut typing = false;
     loop {
         tokio::select! {
             event = rx.recv() => match event {
-                Ok((couple, by, _)) if couple != code || by == me => {}
-                Ok((_, _, event)) => {
+                Ok((couple, by, from, event)) if couple != code || !forwards(&by, from, event, &me, device) => {}
+                Ok((_, _, _, event)) => {
                     if socket.send(Message::Text(frame(event).into())).await.is_err() { break }
                 }
                 // Lagged: some events were dropped, but one "changed" covers them all.
@@ -792,7 +896,7 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(Str
                 Some(Ok(Message::Text(text))) => {
                     if let Some(on) = typing_frame(text.as_str()) {
                         typing = on;
-                        app.typing(&code, &me, on);
+                        app.typing(&code, &me, device, on);
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -801,16 +905,26 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(Str
         }
     }
     // The app closed mid-sentence: the partner's indicator goes now instead of timing out.
-    if typing { app.typing(&code, &me, false) }
+    if typing { app.typing(&code, &me, device, false) }
+}
+
+/// Whether a socket of `me` on `device` passes on what `by` did on `from`. A change reaches every
+/// other device, my own too (my Mac refreshes when my phone sent something); typing reaches only
+/// the partner.
+fn forwards(by: &str, from: u32, event: Event, me: &str, device: u32) -> bool {
+    match event {
+        Event::Changed => !(by == me && from == device),
+        Event::Typing(_) => by != me,
+    }
 }
 
 impl App {
-    fn changed(&self, code: &str, by: &str) {
-        let _ = self.events.send((code.to_string(), by.to_string(), Event::Changed)); // Err only means no app is open right now
+    fn changed(&self, code: &str, by: &str, device: u32) {
+        let _ = self.events.send((code.to_string(), by.to_string(), device, Event::Changed)); // Err only means no app is open right now
     }
 
-    fn typing(&self, code: &str, by: &str, on: bool) {
-        let _ = self.events.send((code.to_string(), by.to_string(), Event::Typing(on)));
+    fn typing(&self, code: &str, by: &str, device: u32, on: bool) {
+        let _ = self.events.send((code.to_string(), by.to_string(), device, Event::Typing(on)));
     }
 
     /// Pushes in the background so the request answers right away; a failed push only gets logged.
@@ -845,8 +959,13 @@ impl App {
                 let mut store = self.store.lock().await;
                 if let Some(devices) = store.devices.get_mut(code) {
                     devices.retain(|_, d| d.token != device.token);
-                    let _ = self.save(&store).await;
                 }
+                for linked in store.linked.get_mut(code).into_iter().flat_map(|m| m.values_mut()).flat_map(|d| d.values_mut()) {
+                    if linked.push.as_ref().is_some_and(|d| d.token == device.token) {
+                        linked.push = None;
+                    }
+                }
+                let _ = self.save(&store).await;
             }
             Err(e) => {
                 self.metrics.push("failed");
@@ -914,6 +1033,8 @@ fn now() -> u64 {
 struct Member {
     couple: String,
     name: String,
+    /// 1 for the person's phone, 2 and up for a linked device.
+    device: u32,
 }
 
 const OUTDATED: &str = "This version of Complice is out of date. Update it from TestFlight.";
@@ -921,7 +1042,9 @@ const OUTDATED: &str = "This version of Complice is out of date. Update it from 
 /// Every request except /health and /pair is signed by the phone's own Ed25519 key: the
 /// signature covers the method, path and query, a timestamp, and a hash of the body.
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    if matches!(request.uri().path(), "/health" | "/pair") {
+    let open = matches!(request.uri().path(), "/health" | "/pair" | "/link/join")
+        || (request.method() == axum::http::Method::GET && request.uri().path().starts_with("/provision/"));
+    if open {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -969,7 +1092,14 @@ fn verify(store: &Store, method: &str, path: &str, body: &[u8], key: &str, time:
 // shortcut: scans every couple per request; fine for a handful of couples, index by key if that grows.
 fn find_member(store: &Store, key: &str) -> Option<Member> {
     store.members.iter().find_map(|(couple, names)| {
-        names.iter().find(|(_, k)| *k == key).map(|(name, _)| Member { couple: couple.clone(), name: name.clone() })
+        names.iter().find(|(_, k)| *k == key).map(|(name, _)| Member { couple: couple.clone(), name: name.clone(), device: 1 })
+    })
+    .or_else(|| {
+        store.linked.iter().find_map(|(couple, names)| {
+            names.iter().find_map(|(name, devices)| {
+                devices.iter().find(|(_, d)| d.key == key).map(|(id, _)| Member { couple: couple.clone(), name: name.clone(), device: *id })
+            })
+        })
     })
 }
 
@@ -999,7 +1129,7 @@ async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Js
     let mut store = app.store.lock().await;
     let couple = pair(&mut store, &hex(&Sha256::digest(code)), p.name.trim(), &p.key, app.signups_open && !p.join, now())?;
     app.save(&store).await?;
-    app.changed(&couple, p.name.trim());
+    app.changed(&couple, p.name.trim(), 1);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1008,10 +1138,138 @@ async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Js
 async fn invite(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
     let code = hex(&random::<16>());
     let mut store = app.store.lock().await;
-    let invite = Invite { couple: member.couple, by: Some(member.name), expires: Some(now() + 24 * 3600) };
+    let invite = Invite { couple: member.couple, by: Some(member.name), expires: Some(now() + 24 * 3600), link: None };
     store.invites.insert(hex(&Sha256::digest(&code)), invite);
     app.save(&store).await?;
     Ok(Json(json!({ "code": code })))
+}
+
+/// A one-time code, good for 10 minutes, that links a new device (a Mac) to my phone. Only the
+/// phone makes one: it holds what the new device needs, and sends it over /provision.
+async fn link(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
+    if member.device != 1 {
+        return Err((StatusCode::FORBIDDEN, "link a device from your phone"));
+    }
+    let code = hex(&random::<16>());
+    let mut store = app.store.lock().await;
+    if device_ids(&store, &member.couple, &member.name).len() > MAX_LINKED {
+        return Err((StatusCode::CONFLICT, "you've linked as many devices as Complice allows: unlink one first"));
+    }
+    let invite = Invite { couple: member.couple, by: None, expires: Some(now() + LINK_TTL), link: Some(member.name) };
+    store.invites.insert(hex(&Sha256::digest(&code)), invite);
+    app.save(&store).await?;
+    Ok(Json(json!({ "code": code })))
+}
+
+/// The new device joins with the code from /link (`Authorization: Bearer <code>`) and its own key,
+/// and learns who it belongs to and its device number. The code works once.
+async fn link_join(State(app): State<Arc<App>>, headers: HeaderMap, Json(j): Json<LinkJoin>) -> Result<Json<Value>, Error> {
+    let code = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if BASE64_STANDARD.decode(&j.key).map_or(true, |k| k.len() != 32) {
+        return Err((StatusCode::BAD_REQUEST, "malformed key"));
+    }
+    let mut store = app.store.lock().await;
+    let (couple, name, device) = join_link(&mut store, &hex(&Sha256::digest(code)), &j.key, j.label.chars().take(64).collect(), now())?;
+    app.save(&store).await?;
+    app.changed(&couple, &name, device);
+    Ok(Json(json!({ "name": name, "device": device })))
+}
+
+/// The linking rules; returns (couple, name, device) of the newly linked device.
+fn join_link(store: &mut Store, code: &str, key: &str, label: String, now: u64) -> Result<(String, String, u32), Error> {
+    if let Some(m) = find_member(store, key) {
+        if m.device != 1 {
+            return Ok((m.couple, m.name, m.device)); // linking again is harmless
+        }
+        return Err((StatusCode::CONFLICT, "this key already belongs to a phone"));
+    }
+    store.invites.retain(|_, i| i.expires.is_none_or(|at| at > now));
+    let Some(Invite { couple, link: Some(name), .. }) = store.invites.get(code).cloned() else {
+        return Err((StatusCode::FORBIDDEN, "this link code doesn't work (any more): show a new one on your phone"));
+    };
+    store.invites.remove(code);
+    let devices = store.linked.entry(couple.clone()).or_default().entry(name.clone()).or_default();
+    if devices.len() >= MAX_LINKED {
+        return Err((StatusCode::CONFLICT, "you've linked as many devices as Complice allows: unlink one first"));
+    }
+    let device = devices.keys().last().map_or(2, |d| d + 1);
+    devices.insert(device, Linked { key: key.into(), label, ..Linked::default() });
+    Ok((couple, name, device))
+}
+
+/// Every device in the couple, phones included: an app sends each message to each of them.
+async fn linked_devices(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Json<Value> {
+    let code = member.couple.as_str();
+    let store = app.store.lock().await;
+    Json(json!({ "you": member.device, "devices": all_devices(&store, code) }))
+}
+
+fn all_devices(store: &Store, code: &str) -> Vec<Value> {
+    let mut out = vec![];
+    for name in members(store, code) {
+        for device in device_ids(store, code, name) {
+            let linked = linked_of(store, code, name, device);
+            // A device without published keys can't be written to yet; it shows up once it has them.
+            let ready = bundle_of(store, code, name, device).is_some();
+            out.push(json!({ "name": name, "device": device, "label": linked.map_or("", |l| l.label.as_str()), "ready": ready }));
+        }
+    }
+    out
+}
+
+/// Unlinks one of my linked devices (from any of my devices, the unlinked one included).
+async fn unlink(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(device): Path<u32>) -> Result<StatusCode, Error> {
+    let (code, me) = (member.couple.as_str(), member.name.as_str());
+    let mut store = app.store.lock().await;
+    let removed = store.linked.get_mut(code).and_then(|m| m.get_mut(me)).and_then(|d| d.remove(&device));
+    if removed.is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such linked device"));
+    }
+    app.save(&store).await?;
+    app.changed(code, me, member.device);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The Signal keys of one device in the couple (the partner's or one of my own), with one one-time
+/// prekey, which the server removes for the asker.
+async fn device_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path((name, device)): Path<(String, u32)>) -> Result<Json<PartnerKeys>, Error> {
+    let code = member.couple.as_str();
+    if name == member.name && device == member.device {
+        return Err((StatusCode::BAD_REQUEST, "that's this device"));
+    }
+    let mut store = app.store.lock().await;
+    if !members(&store, code).contains(name.as_str()) {
+        return Err((StatusCode::NOT_FOUND, "no such person in this couple"));
+    }
+    let bundle = bundle_mut(&mut store, code, &name, device).ok_or((StatusCode::NOT_FOUND, "that device hasn't set up encryption yet"))?;
+    let handed = take_bundle(bundle);
+    app.save(&store).await?;
+    Ok(Json(PartnerKeys { name, bundle: handed }))
+}
+
+/// My phone leaves a sealed message for the device being linked, which shows the provisioning id
+/// and its public key in a QR code. The server can't read it.
+async fn put_provision(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, body: String) -> Result<StatusCode, Error> {
+    if member.device != 1 {
+        return Err((StatusCode::FORBIDDEN, "link a device from your phone"));
+    }
+    if !valid_id(&id) || id.len() < 32 || body.is_empty() || body.len() > 64 * 1024 {
+        return Err((StatusCode::BAD_REQUEST, "malformed provisioning message"));
+    }
+    let mut provisions = app.provisions.lock().await;
+    let at = now();
+    provisions.retain(|_, (_, expires)| *expires > at);
+    provisions.insert(id, (body, at + LINK_TTL));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The device being linked asks for its message, without signing (it has no key the server knows
+/// yet): 404 until the phone has left it, then once. The random id is the only way to ask for it.
+async fn take_provision(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<String, Error> {
+    let mut provisions = app.provisions.lock().await;
+    let at = now();
+    provisions.retain(|_, (_, expires)| *expires > at);
+    provisions.remove(&id).map(|(body, _)| body).ok_or((StatusCode::NOT_FOUND, "nothing yet"))
 }
 
 /// A code that lets a phone join a couple, stored as the SHA-256 of the code.
@@ -1021,6 +1279,10 @@ struct Invite {
     /// Who made it, for an invite that replaces their partner's phone; None for a new couple's code.
     by: Option<String>,
     expires: Option<u64>,
+    /// A code that links a device to this person's phone (POST /link). An older server reads it as a
+    /// new couple's code, which refuses the name: harmless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
 }
 
 const INVALID_CODE: &str = "this code doesn't work (any more): ask your partner for a new invite in Settings";
@@ -1032,9 +1294,11 @@ fn pair(store: &mut Store, code: &str, name: &str, key: &str, signups_open: bool
     }
     store.invites.retain(|_, i| i.expires.is_none_or(|at| at > now));
     let couple = match store.invites.get(code).cloned() {
+        // A code for linking a device doesn't join a couple.
+        Some(Invite { link: Some(_), .. }) => return Err((StatusCode::FORBIDDEN, INVALID_CODE)),
         None if signups_open => {
             let couple = hex(&random::<16>());
-            store.invites.insert(code.into(), Invite { couple: couple.clone(), by: None, expires: None });
+            store.invites.insert(code.into(), Invite { couple: couple.clone(), by: None, expires: None, link: None });
             couple
         }
         None => return Err((StatusCode::FORBIDDEN, INVALID_CODE)),
@@ -1048,6 +1312,7 @@ fn pair(store: &mut Store, code: &str, name: &str, key: &str, signups_open: bool
                 store.keys.get_mut(&couple).map(|m| m.remove(&gone));
                 store.devices.get_mut(&couple).map(|m| m.remove(&gone));
                 store.inbox.get_mut(&couple).map(|m| m.remove(&gone));
+                store.linked.get_mut(&couple).map(|m| m.remove(&gone));
             }
             couple
         }
@@ -1171,9 +1436,57 @@ fn end_play(play: &mut Play, photos: &mut [Photo]) -> Vec<String> {
     gone
 }
 
-/// Push devices of everyone in the couple except `me`.
+/// Push devices of everyone in the couple except `me`: their phone and linked devices.
 fn others(store: &Store, code: &str, me: &str) -> Vec<Device> {
-    store.devices.get(code).map_or(vec![], |d| d.iter().filter(|(n, _)| *n != me).map(|(_, d)| d.clone()).collect())
+    members(store, code).into_iter().filter(|n| *n != me).flat_map(|n| pushes(store, code, n)).collect()
+}
+
+/// Where to push `name`: their phone and every linked device that allowed notifications.
+fn pushes(store: &Store, code: &str, name: &str) -> Vec<Device> {
+    device_ids(store, code, name).into_iter().filter_map(|d| device_push(store, code, name, d)).collect()
+}
+
+fn device_push(store: &Store, code: &str, name: &str, device: u32) -> Option<Device> {
+    if device == 1 {
+        store.devices.get(code).and_then(|d| d.get(name)).cloned()
+    } else {
+        linked_of(store, code, name, device).and_then(|l| l.push.clone())
+    }
+}
+
+/// `name`'s devices: 1 (their phone), then any linked ones.
+fn device_ids(store: &Store, code: &str, name: &str) -> Vec<u32> {
+    let linked = store.linked.get(code).and_then(|m| m.get(name)).into_iter().flat_map(|d| d.keys().copied());
+    std::iter::once(1).chain(linked).collect()
+}
+
+fn linked_of<'a>(store: &'a Store, code: &str, name: &str, device: u32) -> Option<&'a Linked> {
+    store.linked.get(code)?.get(name)?.get(&device)
+}
+
+fn linked_mut<'a>(store: &'a mut Store, code: &str, name: &str, device: u32) -> Option<&'a mut Linked> {
+    store.linked.get_mut(code)?.get_mut(name)?.get_mut(&device)
+}
+
+fn bundle_of<'a>(store: &'a Store, code: &str, name: &str, device: u32) -> Option<&'a KeyBundle> {
+    if device == 1 { store.keys.get(code)?.get(name) } else { linked_of(store, code, name, device)?.bundle.as_ref() }
+}
+
+fn bundle_mut<'a>(store: &'a mut Store, code: &str, name: &str, device: u32) -> Option<&'a mut KeyBundle> {
+    if device == 1 { store.keys.get_mut(code)?.get_mut(name) } else { linked_mut(store, code, name, device)?.bundle.as_mut() }
+}
+
+fn inbox_of<'a>(store: &'a Store, code: &str, name: &str, device: u32) -> Option<&'a Vec<Envelope>> {
+    if device == 1 { store.inbox.get(code)?.get(name) } else { Some(&linked_of(store, code, name, device)?.inbox) }
+}
+
+/// The queue for one device; the phone's is made on first use, a linked device's exists while it's linked.
+fn inbox_mut<'a>(store: &'a mut Store, code: &str, name: &str, device: u32) -> Option<&'a mut Vec<Envelope>> {
+    if device == 1 {
+        Some(store.inbox.entry(code.into()).or_default().entry(name.into()).or_default())
+    } else {
+        Some(&mut linked_mut(store, code, name, device)?.inbox)
+    }
 }
 
 /// The APNs signing key (APNS_KEY: the .p8 PEM), its key id and the team id, from the environment.
@@ -1207,7 +1520,7 @@ mod tests {
 
     #[test]
     fn only_my_waiting_envelope_is_taken_back() {
-        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into() };
+        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None };
         let mut queue = vec![e("m1", "Tom"), e("m1", "Tom"), e("m2", "Tom"), e("m1", "Bella")];
         assert!(take_back(&mut queue, "m1", "Tom"));
         assert_eq!(queue.iter().map(|e| (e.id.as_str(), e.from.as_str())).collect::<Vec<_>>(), [("m2", "Tom"), ("m1", "Bella")]);
@@ -1258,7 +1571,7 @@ mod tests {
         assert_eq!(pair(&mut s, "code", "bella", "k-bella", false, 0), Ok(couple.clone()));
         assert!(s.invites.is_empty(), "both phones are in: the code is forgotten");
         assert_eq!(pair(&mut s, "code", "eve", "k-eve", false, 0), Err((StatusCode::FORBIDDEN, INVALID_CODE)));
-        assert_eq!(find_member(&s, "k-bella"), Some(Member { couple, name: "bella".into() }));
+        assert_eq!(find_member(&s, "k-bella"), Some(Member { couple, name: "bella".into(), device: 1 }));
     }
 
     #[test]
@@ -1267,7 +1580,7 @@ mod tests {
         let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
         pair(&mut s, "code", "bella", "k-bella", true, 0).unwrap();
         s.keys.entry(couple.clone()).or_default().insert("bella".into(), bundle(1));
-        s.invites.insert("invite".into(), Invite { couple: couple.clone(), by: Some("tom".into()), expires: Some(100) });
+        s.invites.insert("invite".into(), Invite { couple: couple.clone(), by: Some("tom".into()), expires: Some(100), link: None });
         assert_eq!(pair(&mut s, "invite", "tom", "k-new", false, 50).unwrap_err().0, StatusCode::CONFLICT, "not under the inviter's name");
         assert_eq!(pair(&mut s, "invite", "bella", "k-bella-new", false, 50), Ok(couple.clone()));
         assert_eq!(find_member(&s, "k-bella"), None, "the old phone is out");
@@ -1275,7 +1588,7 @@ mod tests {
         assert_eq!(names(&s, &couple), ["bella", "tom"]);
         assert_eq!(pair(&mut s, "invite", "eve", "k-eve", false, 60), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "used up");
 
-        s.invites.insert("late".into(), Invite { couple, by: Some("tom".into()), expires: Some(100) });
+        s.invites.insert("late".into(), Invite { couple, by: Some("tom".into()), expires: Some(100), link: None });
         assert_eq!(pair(&mut s, "late", "bella", "k-3", false, 101), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "expired");
     }
 
@@ -1285,7 +1598,7 @@ mod tests {
         let legacy = hex(&Sha256::digest("old-code"));
         s.keys.entry(legacy.clone()).or_default().insert("tom".into(), bundle(0));
         s.keys.get_mut(&legacy).unwrap().insert("bella".into(), bundle(0));
-        s.invites.insert(legacy.clone(), Invite { couple: legacy.clone(), by: None, expires: None });
+        s.invites.insert(legacy.clone(), Invite { couple: legacy.clone(), by: None, expires: None, link: None });
         assert_eq!(pair(&mut s, &legacy, "eve", "k-eve", false, 0).unwrap_err().0, StatusCode::CONFLICT);
         assert_eq!(pair(&mut s, &legacy, "tom", "k-tom", false, 0), Ok(legacy.clone()));
         assert_eq!(pair(&mut s, &legacy, "bella", "k-bella", false, 0), Ok(legacy.clone()));
@@ -1303,7 +1616,7 @@ mod tests {
             BASE64_STANDARD.encode(secret.sign(signed_message(method, path, time, body).as_bytes()).to_bytes())
         };
         let sig = sign("POST", "/inbox", "1000", b"{}");
-        assert_eq!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1010), Ok(Member { couple: "c".into(), name: "tom".into() }));
+        assert_eq!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1010), Ok(Member { couple: "c".into(), name: "tom".into(), device: 1 }));
         assert!(verify(&s, "POST", "/inbox", b"{\"x\":1}", &key, "1000", &sig, 1010).is_err(), "a changed body");
         assert!(verify(&s, "POST", "/inbox/ack", b"{}", &key, "1000", &sig, 1010).is_err(), "a different path");
         assert!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1400).is_err(), "too old");
@@ -1387,5 +1700,78 @@ mod tests {
         }
         assert!(list.iter().any(|p| p.id == "0")); // the play photo's record (and file) survive
         assert_eq!(list.iter().filter(|p| p.opened_at.is_some() && !p.play).count(), KEEP_OPENED);
+    }
+
+    #[test]
+    fn a_link_code_adds_one_device_to_its_person_once_within_ten_minutes() {
+        let mut s = Store::default();
+        let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        pair(&mut s, "code", "bella", "k-bella", false, 0).unwrap();
+        let link = |s: &mut Store, code: &str| {
+            s.invites.insert(code.into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
+        };
+        link(&mut s, "l1");
+        assert_eq!(pair(&mut s, "l1", "eve", "k-eve", true, 0), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "a link code joins no couple");
+        assert_eq!(join_link(&mut s, "l1", "k-mac", "Mac".into(), 10), Ok((couple.clone(), "tom".into(), 2)));
+        assert_eq!(join_link(&mut s, "l1", "k-mac", "Mac".into(), 10), Ok((couple.clone(), "tom".into(), 2)), "again is harmless");
+        assert!(join_link(&mut s, "l1", "k-other", "".into(), 10).is_err(), "the code works once");
+        assert_eq!(join_link(&mut s, "l1", "k-tom", "".into(), 10).unwrap_err().0, StatusCode::CONFLICT, "a phone's key");
+        link(&mut s, "l2");
+        assert!(join_link(&mut s, "l2", "k-late", "".into(), 601).is_err(), "expired");
+        assert_eq!(find_member(&s, "k-mac"), Some(Member { couple: couple.clone(), name: "tom".into(), device: 2 }));
+        assert_eq!(device_ids(&s, &couple, "tom"), [1, 2]);
+        assert_eq!(names(&s, &couple), ["bella", "tom"], "a linked device isn't a third person");
+        for (i, code) in ["l3", "l4", "l5"].into_iter().enumerate() {
+            link(&mut s, code);
+            let joined = join_link(&mut s, code, &format!("k-{code}"), "".into(), 10);
+            assert_eq!(joined.is_ok(), i < 2, "at most {MAX_LINKED} linked devices");
+        }
+    }
+
+    #[test]
+    fn each_device_has_its_own_inbox_keys_and_push() {
+        let mut s = Store::default();
+        let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        pair(&mut s, "code", "bella", "k-bella", false, 0).unwrap();
+        s.invites.insert("l".into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
+        join_link(&mut s, "l", "k-mac", "".into(), 0).unwrap();
+        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1) };
+        inbox_mut(&mut s, &couple, "tom", 1).unwrap().push(e("to-phone"));
+        inbox_mut(&mut s, &couple, "tom", 2).unwrap().push(e("to-mac"));
+        assert!(inbox_mut(&mut s, &couple, "tom", 3).is_none(), "no such device");
+        assert_eq!(inbox_of(&s, &couple, "tom", 1).unwrap()[0].id, "to-phone");
+        assert_eq!(inbox_of(&s, &couple, "tom", 2).unwrap()[0].id, "to-mac");
+        assert!(bundle_of(&s, &couple, "tom", 2).is_none());
+        linked_mut(&mut s, &couple, "tom", 2).unwrap().bundle = Some(bundle(1));
+        assert_eq!(bundle_of(&s, &couple, "tom", 2).map(|b| b.prekeys.len()), Some(1));
+        s.devices.entry(couple.clone()).or_default().insert("tom".into(), Device { token: "phone".into(), sandbox: false });
+        linked_mut(&mut s, &couple, "tom", 2).unwrap().push = Some(Device { token: "mac".into(), sandbox: false });
+        assert_eq!(others(&s, &couple, "bella").into_iter().map(|d| d.token).collect::<Vec<_>>(), ["phone", "mac"]);
+        assert!(others(&s, &couple, "tom").is_empty(), "nobody pushes themselves");
+        let listed = all_devices(&s, &couple);
+        assert_eq!(listed.len(), 3);
+        // Bella replaces her phone with Tom's invite: nothing of Tom's goes. Tom does the same: his Mac goes too.
+        s.invites.insert("inv".into(), Invite { couple: couple.clone(), by: Some("bella".into()), expires: Some(100), link: None });
+        pair(&mut s, "inv", "tom", "k-tom2", false, 0).unwrap();
+        assert_eq!(device_ids(&s, &couple, "tom"), [1], "a new phone starts without the old one's linked devices");
+    }
+
+    #[test]
+    fn changes_reach_my_other_devices_but_typing_only_my_partner() {
+        assert!(forwards("tom", 1, Event::Changed, "tom", 2), "my Mac refreshes when my phone sends");
+        assert!(!forwards("tom", 1, Event::Changed, "tom", 1), "not the device that did it");
+        assert!(forwards("tom", 1, Event::Changed, "bella", 1));
+        assert!(!forwards("tom", 1, Event::Typing(true), "tom", 2), "I don't see my own typing");
+        assert!(forwards("tom", 2, Event::Typing(true), "bella", 1));
+    }
+
+    #[test]
+    fn a_store_from_before_devices_loads_and_old_envelopes_round_trip() {
+        let old = br#"{"photos":{},"devices":{},"play":{},"keys":{},"inbox":{"c":{"tom":[{"id":"x","from":"bella","at":1,"kind":2,"body":"b"}]}}}"#;
+        let store: Store = serde_json::from_slice(old).unwrap();
+        assert!(store.linked.is_empty());
+        assert_eq!(store.inbox["c"]["tom"][0].device, None);
+        let json = serde_json::to_string(&store.inbox["c"]["tom"][0]).unwrap();
+        assert!(!json.contains("device"), "an envelope without a device looks as it did");
     }
 }
