@@ -516,6 +516,9 @@ private struct MessageBubble: View {
     let onInfo: () -> Void
     let onQuote: (String) -> Void
     let onReact: (String) -> Void
+    @State private var menuOpen = false
+    /// Read here so the menu shows a newly picked emoji the next time it opens.
+    @AppStorage(Reactions.key, store: sharedDefaults) private var savedReactions = ""
 
     var body: some View {
         HStack {
@@ -564,9 +567,36 @@ private struct MessageBubble: View {
          message.myReaction.map { "you reacted \($0)" }].compactMap { $0 }.joined(separator: ", ")
     }
 
+    private var menuActions: [MenuAction] {
+        var actions = [MenuAction(title: "Reply", image: "ph.arrow-bend-up-left", run: onReply)]
+        if let item = message.shownMedia {
+            if !item.isGIF, model.media[item.id] != nil {
+                actions.append(MenuAction(title: "Save to My Stickers", image: "ph.sticker") { model.saveSticker(message) })
+            }
+        } else {
+            actions.append(MenuAction(title: "Copy", image: "ph.copy") { UIPasteboard.general.string = message.text })
+        }
+        actions.append(MenuAction(title: "Info", image: "ph.info", run: onInfo))
+        if model.mightBeLost(message) {
+            actions.append(MenuAction(title: "Send Again", image: "ph.arrow-clockwise") { Task { await model.resend(message) } })
+        }
+        if model.canUnsend(message) {
+            actions.append(MenuAction(title: "Delete", image: "ph.trash", destructive: true) { Task { await model.unsend(message) } })
+        }
+        return actions
+    }
+
     @ViewBuilder private var content: some View {
         if let item = message.shownMedia {
             MediaBubble(item: item, mine: mine, quote: quote, onQuote: onQuote)
+        } else if let link = message.link {
+            VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+                // A message that's only the link shows just its card.
+                if quote != nil || message.text.trimmingCharacters(in: .whitespacesAndNewlines) != link.url {
+                    BubbleText(text: message.text, mine: mine, first: first, last: last, quote: quote, onQuote: onQuote)
+                }
+                LinkCard(link: link)
+            }
         } else {
             BubbleText(text: message.text, mine: mine, first: first, last: last, quote: quote, onQuote: onQuote)
         }
@@ -592,31 +622,17 @@ private struct MessageBubble: View {
             .onTapGesture(count: 2) { onReact("❤️") }
             .sensoryFeedback(.impact(weight: .light), trigger: message.myReaction) { _, new in new != nil }
             .overlay(alignment: mine ? .topLeading : .topTrailing) { reactionBadge }
-            .contextMenu {
-                // Signal's reaction bar, as a row of emoji at the top of the menu.
-                ControlGroup {
-                    ForEach(reactionChoices, id: \.self) { emoji in
-                        Button { onReact(emoji) } label: { Text(emoji) }
-                    }
+            // Touch and hold: large reactions above the message, what can be done with it below.
+            .onLongPressGesture(minimumDuration: 0.3) { withoutAnimation { menuOpen = true } }
+            .sensoryFeedback(.impact(weight: .medium), trigger: menuOpen) { _, open in open }
+            .fullScreenCover(isPresented: $menuOpen) {
+                MessageMenu(mine: mine, choices: Reactions.choices(savedReactions), current: message.myReaction,
+                            time: message.at, actions: menuActions, onReact: onReact) {
+                    content.environment(model)
                 }
-                .controlGroupStyle(.palette)
-                Button(action: onReply) { Label("Reply", image: "ph.arrow-bend-up-left") }
-                if let item = message.shownMedia {
-                    if !item.isGIF, model.media[item.id] != nil {
-                        Button { model.saveSticker(message) } label: { Label("Save to My Stickers", image: "ph.sticker") }
-                    }
-                } else {
-                    Button { UIPasteboard.general.string = message.text } label: { Label("Copy", image: "ph.copy") }
-                }
-                Button(action: onInfo) { Label("Info", image: "ph.info") }
-                if model.mightBeLost(message) {
-                    Button { Task { await model.resend(message) } } label: { Label("Send Again", image: "ph.arrow-clockwise") }
-                }
-                if model.canUnsend(message) {
-                    Button(role: .destructive) { Task { await model.unsend(message) } } label: { Label("Delete", image: "ph.trash") }
-                }
-                Text(message.at, format: .dateTime.hour().minute())
+                .presentationBackground(.clear)
             }
+            .accessibilityAction(named: "Reactions and More") { withoutAnimation { menuOpen = true } }
             .overlay(alignment: mine ? .bottomLeading : .bottomTrailing) {
                 if let vanishing {
                     VanishTimer(seenAt: vanishing)
@@ -784,9 +800,10 @@ private struct BubbleText: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 if let quote { quoted(quote) }
-                Text(text)
+                Text(linked(text))
             }
                 .foregroundStyle(textColor)
+                .tint(textColor)
                 .padding(.horizontal, 14)
                 .padding(.top, quote == nil ? 9 : 8)
                 .padding(.bottom, 9)
@@ -1554,6 +1571,194 @@ private struct ViewOnce: View {
             withAnimation(AppModel.vanish) { vanished = true }
             try? await Task.sleep(for: .seconds(reduceMotion ? 0.2 : AppModel.vanishDuration))
             close()
+        }
+    }
+}
+
+/// The text with its web links tappable and underlined, in the bubble's own colour.
+private func linked(_ text: String) -> AttributedString {
+    var out = AttributedString(text)
+    guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return out }
+    for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        guard let url = match.url, let range = Range(match.range, in: text),
+              let lower = AttributedString.Index(range.lowerBound, within: out),
+              let upper = AttributedString.Index(range.upperBound, within: out) else { continue }
+        out[lower..<upper].link = url
+        out[lower..<upper].underlineStyle = .single
+    }
+    return out
+}
+
+/// A link's card under its message: the page's picture, title and site, as the sender's phone saw
+/// them. A tap opens the link.
+private struct LinkCard: View {
+    @Environment(\.openURL) private var openURL
+    let link: LinkPreview
+    private let width: CGFloat = 250
+
+    var body: some View {
+        Button { if let url = URL(string: link.url) { openURL(url) } } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                if let data = link.image, let image = UIImage(data: data), image.size.width > 0 {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: width, height: min(max(width * image.size.height / image.size.width, 110), 260))
+                        .clipped()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    if let title = link.title { Text(title).font(.subheadline.weight(.semibold)).lineLimit(2) }
+                    if let text = link.text, !text.isEmpty { Text(text).font(.footnote).lineLimit(5) }
+                    Text(link.site ?? URL(string: link.url)?.host() ?? link.url)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: width)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(.rect(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color(.separator).opacity(0.6), lineWidth: 0.5))
+            .contentShape(.rect(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel([link.title, link.text, link.site].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint("Opens the link")
+    }
+}
+
+/// Opens or closes a full-screen cover at once, without its slide.
+private func withoutAnimation(_ change: () -> Void) {
+    var transaction = Transaction()
+    transaction.disablesAnimations = true
+    withTransaction(transaction, change)
+}
+
+struct MenuAction: Identifiable {
+    var id: String { title }
+    let title: String
+    let image: String
+    var destructive = false
+    let run: () -> Void
+}
+
+/// A message's menu, as in Signal: the blurred conversation, large reactions over the message
+/// (+ opens the emoji keyboard for any other), and what can be done with it underneath.
+private struct MessageMenu<Preview: View>: View {
+    @Environment(\.dismiss) private var dismiss
+    let mine: Bool
+    let choices: [String]
+    let current: String?
+    let time: Date
+    let actions: [MenuAction]
+    let onReact: (String) -> Void
+    @ViewBuilder let preview: Preview
+    @State private var shown = false
+    @State private var custom = ""
+    @State private var typing = false
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+                .ignoresSafeArea()
+                .opacity(shown ? 1 : 0)
+                .onTapGesture { close() }
+                .accessibilityLabel("Close")
+                .accessibilityAddTraits(.isButton)
+            VStack(alignment: mine ? .trailing : .leading, spacing: 10) {
+                bar
+                // Picking any emoji: only the bar, just above the keyboard.
+                if !typing {
+                    preview
+                        .allowsHitTesting(false)
+                        .frame(maxHeight: 300, alignment: .top)
+                        .clipped()
+                    list
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+            .scaleEffect(shown ? 1 : 0.92, anchor: mine ? .trailing : .leading)
+            .opacity(shown ? 1 : 0)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: typing)
+        }
+        .onAppear { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { shown = true } }
+    }
+
+    private var bar: some View {
+        HStack(spacing: 2) {
+            ForEach(choices, id: \.self) { emoji in
+                Button { pick(emoji) } label: {
+                    Text(emoji)
+                        .font(.system(size: 30))
+                        .frame(width: 44, height: 44)
+                        .background(current == emoji ? Color.secondary.opacity(0.3) : .clear, in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(current == emoji ? "Remove \(emoji)" : emoji)
+            }
+            if typing {
+                EmojiField(emoji: $custom, editing: $typing, size: 28) {
+                    Reactions.remember(custom)
+                    pick(custom)
+                }
+                .frame(width: 44, height: 44)
+                .background(Color(.tertiarySystemFill), in: .circle)
+            } else {
+                Button { typing = true } label: {
+                    Image("ph.plus").resizable().frame(width: 20, height: 20)
+                        .frame(width: 44, height: 44)
+                        .background(Color(.tertiarySystemFill), in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("More Reactions")
+            }
+        }
+        .padding(6)
+        .background(.regularMaterial, in: .capsule)
+        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            ForEach(actions) { action in
+                Button { close(then: action.run) } label: {
+                    HStack {
+                        Text(action.title)
+                        Spacer()
+                        Image(action.image).resizable().frame(width: 20, height: 20)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 46)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(action.destructive ? Color.red : Color.primary)
+                Divider()
+            }
+            Text(time, format: .dateTime.hour().minute())
+                .font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+        }
+        .frame(width: 250)
+        .background(.regularMaterial, in: .rect(cornerRadius: 14, style: .continuous))
+        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+    }
+
+    private func pick(_ emoji: String) {
+        guard !emoji.isEmpty else { return }
+        close { onReact(emoji) }
+    }
+
+    private func close(then run: @escaping () -> Void = {}) {
+        typing = false
+        withAnimation(.easeOut(duration: 0.15)) { shown = false } completion: {
+            withoutAnimation { dismiss() }
+            run()
         }
     }
 }

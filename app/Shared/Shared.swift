@@ -39,6 +39,9 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// A sticker or GIF instead of text. Older builds don't know this key and show `text`, which
     /// then says what was sent (see `Media.fallback`).
     var media: Media? = nil
+    /// A preview of the first link in `text`, made on the sender's phone, so the partner's phone never
+    /// contacts the site. Older builds don't know this key and show the text, link included.
+    var link: LinkPreview? = nil
 
     /// What the message says in a quote, the reply bar or VoiceOver: the text, or what was sent.
     var summary: String {
@@ -51,6 +54,18 @@ struct ChatMessage: Codable, Equatable, Identifiable {
 
     /// The sticker or GIF this build can draw; nil for text, or a kind from a newer build.
     var shownMedia: Media? { media.flatMap { $0.kind == Media.gif || $0.kind == Media.sticker ? $0 : nil } }
+}
+
+/// What a link's card shows: from the page's OpenGraph tags, or for an X post its text and author.
+struct LinkPreview: Codable, Equatable {
+    let url: String
+    var title: String? = nil
+    /// The page's description, or the post's text.
+    var text: String? = nil
+    /// Who or what it's from: "YouTube", "@nasa on X".
+    var site: String? = nil
+    /// A small JPEG of the page's picture, at most 600 pixels wide.
+    var image: Data? = nil
 }
 
 /// A sticker or GIF in a message. Its bytes are sealed on the sender's phone with `key` and kept a
@@ -88,8 +103,28 @@ struct GIF: Decodable, Identifiable, Equatable {
     let full: Image
 }
 
-/// The reactions offered on a message's menu, Signal's six.
-let reactionChoices = ["❤️", "👍", "👎", "😂", "😮", "😢"]
+/// The six reactions on a message's menu: Signal's at first. An emoji picked with + takes the
+/// first place and pushes out the last, so custom ones replace the defaults one by one.
+/// Kept on this device only, space-separated (no emoji contains a space).
+enum Reactions {
+    static let defaults = ["❤️", "👍", "👎", "😂", "😮", "😢"]
+    static let key = "reactionChoices"
+
+    static func choices(_ saved: String) -> [String] {
+        let list = saved.split(separator: " ").map(String.init)
+        return list.count == defaults.count ? list : defaults
+    }
+
+    static func remember(_ emoji: String) {
+        var list = choices(sharedDefaults.string(forKey: key) ?? "")
+        guard !list.contains(emoji) else { return }
+        list.insert(emoji, at: 0)
+        list.removeLast()
+        sharedDefaults.set(list.joined(separator: " "), forKey: key)
+    }
+}
+
+var reactionChoices: [String] { Reactions.choices(sharedDefaults.string(forKey: Reactions.key) ?? "") }
 
 /// What the partner's phone confirms, end to end, about something I sent. The server can't forge one.
 enum ReceiptKind: String, Codable, CaseIterable {

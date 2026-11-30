@@ -563,6 +563,15 @@ final class AppModel {
     /// back in the field, so the banner needs no Retry).
     func deliver(_ pending: ChatMessage) async -> Bool {
         defer { sendingIDs.remove(pending.id) }
+        var pending = pending
+        // A link's card is made here, on my phone, and travels with the message.
+        if pending.media == nil, pending.link == nil, let url = LinkPreviews.firstURL(in: pending.text),
+           let preview = await LinkPreviews.make(for: url) {
+            pending.link = preview
+            if let i = messages.firstIndex(where: { $0.id == pending.id }) {
+                withAnimation(Self.motion) { messages[i].link = preview }
+            }
+        }
         // A sticker or GIF goes up first, so the message never arrives without it. It can't wait
         // for a connection like text: it goes now or the banner offers to try again.
         if let media = pending.media, let sealed = unsentMedia.removeValue(forKey: pending.id) {
