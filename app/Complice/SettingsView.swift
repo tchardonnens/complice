@@ -625,3 +625,11 @@ struct IdentityChangedNotice: View {
         }
     }
 }
+
+struct SettingsButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Button { model.showSettings = true } label: { Label("Settings", image: "ph.gear-six") }
+    }
+}

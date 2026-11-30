@@ -15,6 +15,7 @@ Versions are semantic (major.minor.patch). For a release, add an entry at the to
 | `Complice/` | The app: Mood and Chat tabs, settings. |
 | `CompliceWidget/` | The widget showing your partner's mood. |
 | `CompliceShare/` | Share extension for sending a photo from other apps. |
+| `Core/` | The app's model and the little that differs between iPhone and Mac, for both apps. |
 | `Shared/` | Code all three use: the API client, settings, and `Signal/` (end-to-end encryption). |
 | `CompliceTests/` | End-to-end tests and the simulator seeding helper. |
 | `Packages/LibSignalFfi/` | The prebuilt libsignal binary. |
