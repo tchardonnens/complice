@@ -87,6 +87,15 @@ struct Conversation: Codable, Equatable {
         messages = all
     }
 
+    /// The partner's messages I saw on my other device: they vanish here on the same clock, and
+    /// that device already told the partner.
+    mutating func seenElsewhere(_ ids: [String], now: Date) {
+        guard var all = messages else { return }
+        let ids = Set(ids)
+        for i in all.indices where ids.contains(all[i].id) && all[i].seenAt == nil { all[i].seenAt = now }
+        messages = all
+    }
+
     /// A reaction to a message, mine or theirs; nil takes it back. A message that's gone takes none.
     mutating func react(_ id: String, mine: Bool, _ emoji: String?) {
         guard var all = messages, let i = all.firstIndex(where: { $0.id == id }) else { return }

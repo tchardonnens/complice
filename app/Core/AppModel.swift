@@ -166,6 +166,7 @@ final class AppModel {
         do {
             try await SecureChannel.pairIfNeeded() // every other request is signed by the paired key
             let sync = try await API.sync()
+            try SecureChannel.updateDevices(sync.devices, you: sync.device)
             try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
             try await SecureChannel.receive(sync.inbox, sendingReceipts: false) { [weak self] reading in
                 self?.setReading(reading)

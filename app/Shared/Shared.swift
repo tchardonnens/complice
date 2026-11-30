@@ -116,6 +116,20 @@ struct Envelope: Decodable {
     let at: Date
     let kind: UInt8
     let body: String
+    /// The sender's device: 1 for their phone, 2 and up for a linked device such as a Mac. An older
+    /// server leaves it out: then it's their phone.
+    var device: UInt32? = nil
+}
+
+/// One device in the couple, as the server lists it in /sync. Each person has a phone (device 1)
+/// and maybe linked devices; a message goes to each of them, encrypted for each.
+struct DeviceRef: Codable, Equatable, Hashable {
+    let name: String
+    let device: UInt32
+    /// What its owner called it when linking, such as "Thomas's MacBook Air"; "" for a phone.
+    var label: String? = nil
+    /// It has published its keys: until then nothing can be encrypted for it.
+    var ready: Bool? = nil
 }
 
 /// Play Mood for the couple: "off", "requested" (by someone), or "on" (since).
@@ -209,17 +223,29 @@ enum API {
     }
 
     /// `id`: a message's own id, so it can be taken back while it waits (`unsendEnvelope`).
-    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil) async throws {
-        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String? }
+    /// `to` and `device`: one device of the couple (left out: the partner's phone, as older builds
+    /// send). Only an app that got a device list from the server passes them.
+    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil, to: DeviceRef? = nil) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String?; let to: String?; let device: UInt32? }
         var req = try request(url("inbox"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id))
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id, to: to?.name, device: to?.device))
         _ = try await fetch(req)
     }
 
     /// Takes my message back from the partner's inbox; fails (404) once their phone has it.
-    static func unsendEnvelope(_ id: String) async throws { _ = try await call("inbox/\(id)", method: "DELETE") }
+    /// `copies`: how many of their devices it went to; it comes back only while all still wait.
+    static func unsendEnvelope(_ id: String, copies: Int? = nil) async throws {
+        _ = try await call("inbox/\(id)", method: "DELETE", extra: copies.map { [URLQueryItem(name: "copies", value: String($0))] } ?? [])
+    }
+
+    /// One device's Signal keys, with one of its one-time prekeys. 404 from an older server.
+    static func deviceKeys(_ device: DeviceRef) async throws -> PartnerKeys {
+        try decoder.decode(PartnerKeys.self, from: try await call("keys/device", extra: [
+            URLQueryItem(name: "name", value: device.name), URLQueryItem(name: "device", value: String(device.device)),
+        ]))
+    }
 
     /// Deletes my photo while it's unopened; fails (404) once it was opened.
     static func unsendPhoto(_ id: String) async throws { _ = try await call("photos/\(id)", method: "DELETE") }
@@ -313,6 +339,9 @@ enum API {
         let thread: [PhotoInfo]
         let play: PlayState
         let prekeys: Int
+        /// This device's number, and every device in the couple; an older server sends neither.
+        let device: UInt32?
+        let devices: [DeviceRef]?
     }
 
     static func sync() async throws -> Sync { try decoder.decode(Sync.self, from: try await call("sync")) }

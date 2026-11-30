@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.71", date: "2026-11-30", notes: ["Getting ready for Complice on the Mac: once you link a Mac, every message, reaction and receipt reaches each of your devices, and a message you see on one disappears on the other too. Your partner needs this version for their messages to reach your Mac."]),
     Release(version: "0.0.70", date: "2026-11-30", notes: ["Server: ready for linking a Mac to your iPhone. Each linked device gets its own copy of every message, and nothing changes for the apps you have now."]),
     Release(version: "0.0.69", date: "2026-11-30", notes: ["Groundwork for a Mac app: nothing changes on your iPhone."]),
     Release(version: "0.0.68", date: "2026-11-29", notes: ["A new setup, step by step: your name, then start a couple or join one. A wrong code or a name your partner already uses is said right away, on that screen.", "Starting a couple gives a short code that's easy to read out, with a QR code: your partner can point their iPhone's Camera at it to open Complice with the code filled in. You wait on that screen until they've joined.", "Joining has a Paste button, and a mistyped code no longer starts a separate couple by mistake.", "Server: a code entered to join a couple is refused when no couple uses it, instead of starting a new one."]),
