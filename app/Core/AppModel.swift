@@ -522,8 +522,8 @@ final class AppModel {
 
     /// Puts my message on screen at once, with whatever animation the caller wraps it in.
     /// `deliver` then sends it.
-    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil) -> ChatMessage {
-        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo)
+    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil, media: Media? = nil) -> ChatMessage {
+        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo, media: media)
         sendingIDs.insert(pending.id)
         messages.append(pending)
         return pending
@@ -533,6 +533,28 @@ final class AppModel {
     /// back in the field, so the banner needs no Retry).
     func deliver(_ pending: ChatMessage) async -> Bool {
         defer { sendingIDs.remove(pending.id) }
+        // A sticker or GIF goes up first, so the message never arrives without it. It can't wait
+        // for a connection like text: it goes now or the banner offers to try again.
+        if let media = pending.media, let sealed = unsentMedia.removeValue(forKey: pending.id) {
+            do {
+                try await API.uploadMedia(sealed: sealed, id: media.id)
+            } catch {
+                withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
+                let what = media.isGIF ? "Your GIF wasn't sent" : "Your sticker wasn't sent"
+                let retry: () async -> Void = { [weak self] in
+                    guard let self else { return }
+                    let again = withAnimation(Self.motion) { self.post(pending.text, replyTo: pending.replyTo, media: media) }
+                    self.unsentMedia[again.id] = sealed
+                    _ = await self.deliver(again)
+                }
+                if Self.isGone(error) {
+                    fail(what, why: "The Complice server needs an update before it can carry stickers and GIFs.")
+                } else {
+                    fail(what, error, retry: retry)
+                }
+                return false
+            }
+        }
         do {
             // Behind messages already waiting, so they all arrive in order.
             if security?.queued.isEmpty == false { throw URLError(.notConnectedToInternet) }
@@ -585,6 +607,7 @@ final class AppModel {
         withAnimation(Self.motion) { messages.removeAll { $0.id == message.id } }
         do {
             try await SecureChannel.unsend(message)
+            if let media = message.media { try? await API.deleteMedia(media.id) }
         } catch {
             showLocal()
             fail("Your message wasn't deleted", why: Self.isGone(error) ? "It already reached \(partnerName)'s phone." : describe(error))
@@ -643,7 +666,126 @@ final class AppModel {
                 messages = next
                 if theirsArrived { partnerTyping = false } // their message takes the dots' place
             }
+            forgetVanishedMedia()
         }
+    }
+
+    // MARK: Stickers and GIFs
+
+    /// Stickers and GIFs of the conversation, decrypted, by media id. A bubble draws its own as
+    /// soon as it's here, so mine show the moment they're sent.
+    var media: [String: Data] = [:]
+    /// Those that didn't download: the bubble offers a tap to try again.
+    var mediaFailed: Set<String> = []
+    @ObservationIgnored private var loadingMedia: Set<String> = []
+    /// My stickers and GIFs, sealed and waiting to be uploaded by `deliver`, by message id.
+    @ObservationIgnored private var unsentMedia: [String: Data] = [:]
+    /// My stickers, newest first.
+    var stickers: [Sticker] = StickerLibrary.load()
+    /// A sticker is being cut out of a photo.
+    var makingSticker = false
+
+    /// Fetches a sticker or GIF the conversation shows: from this phone if it's here, else from
+    /// the server, decrypted with the key that came in the message.
+    func loadMedia(_ item: Media) async {
+        guard media[item.id] == nil, !loadingMedia.contains(item.id) else { return }
+        if let cached = MediaFiles.cached(item.id) {
+            media[item.id] = cached
+            return
+        }
+        loadingMedia.insert(item.id)
+        defer { loadingMedia.remove(item.id) }
+        do {
+            let data = try PhotoCrypto.open(try await API.downloadMedia(item.id), key: item.key)
+            MediaFiles.store(data, as: item.id)
+            mediaFailed.remove(item.id)
+            withAnimation(Self.motion) { media[item.id] = data }
+        } catch {
+            mediaFailed.insert(item.id)
+        }
+    }
+
+    /// Drops the stickers and GIFs whose messages vanished, here and on disk.
+    private func forgetVanishedMedia() {
+        let ids = Set(messages.compactMap { $0.media?.id })
+        if media.keys.contains(where: { !ids.contains($0) }) { media = media.filter { ids.contains($0.key) } }
+        MediaFiles.keep(ids)
+    }
+
+    /// Shows my sticker or GIF at once (from `shown`, say a GIF's preview, until `load` brings the
+    /// real one), then seals it with its own key, uploads it and sends the message with that key.
+    func sendMedia(kind: String, size: CGSize, shown: Data?, replyTo: String? = nil, load: () async throws -> Data) async {
+        let id = UUID().uuidString
+        var item = Media(kind: kind, id: id, key: Data(), width: Double(size.width), height: Double(size.height))
+        if let shown { media[id] = shown }
+        let pending = withAnimation(Self.motion) { post(Media.fallback(kind), replyTo: replyTo, media: item) }
+        do {
+            let data = try await load()
+            let (sealed, key) = try PhotoCrypto.seal(data)
+            item.key = key
+            MediaFiles.store(data, as: id)
+            media[id] = data
+            // The message on screen gets its key, so a Send Again or the stored copy carries it.
+            guard let i = messages.firstIndex(where: { $0.id == pending.id }) else {
+                sendingIDs.remove(pending.id)
+                return
+            }
+            messages[i].media = item
+            unsentMedia[pending.id] = sealed
+            _ = await deliver(messages[i])
+        } catch {
+            sendingIDs.remove(pending.id)
+            withAnimation(Self.motion) { messages.removeAll { $0.id == pending.id } }
+            fail(kind == Media.gif ? "Your GIF wasn't sent" : "Your sticker wasn't sent", error)
+        }
+    }
+
+    func send(_ sticker: Sticker, replyTo: String? = nil) async {
+        guard let data = StickerLibrary.data(sticker) else { return }
+        await sendMedia(kind: Media.sticker, size: CGSize(width: sticker.width, height: sticker.height), shown: data, replyTo: replyTo) { data }
+    }
+
+    /// A GIF (or GIPHY sticker) from the search: its preview shows at once while the full one downloads.
+    func send(_ gif: GIF, sticker: Bool, preview: Data?, replyTo: String? = nil) async {
+        await sendMedia(kind: sticker ? Media.sticker : Media.gif, size: CGSize(width: gif.full.width, height: gif.full.height),
+                        shown: preview, replyTo: replyTo) { try await API.gifFile(gif.full.url) }
+    }
+
+    /// A GIF from the phone's photos. Only an animated one: a still photo goes as a view-once photo.
+    func sendGIF(_ data: Data, replyTo: String? = nil) async {
+        guard isAnimatedImage(data), let size = imageSize(data) else {
+            fail("That wasn't sent", why: "It isn't a GIF. Send photos with Photo Library instead.")
+            return
+        }
+        guard data.count < 8 * 1024 * 1024 else {
+            fail("That GIF wasn't sent", why: "It's too large. GIFs must be under 8 MB.")
+            return
+        }
+        await sendMedia(kind: Media.gif, size: size, shown: data, replyTo: replyTo) { data }
+    }
+
+    /// Cuts a sticker out of a photo and adds it to my stickers.
+    func makeSticker(from data: Data) async {
+        withAnimation(Self.motion) { makingSticker = true }
+        defer { withAnimation(Self.motion) { makingSticker = false } }
+        guard let made = await StickerMaker.make(from: data), let all = try? StickerLibrary.add(made.png, width: made.width, height: made.height) else {
+            fail("The sticker wasn't made", why: "Complice couldn't read that photo.")
+            return
+        }
+        withAnimation(Self.motion) { stickers = all }
+    }
+
+    /// Keeps a sticker from the conversation among my stickers.
+    func saveSticker(_ message: ChatMessage) {
+        guard let item = message.media, let data = media[item.id], let size = imageSize(data),
+              let all = try? StickerLibrary.add(data, width: size.width, height: size.height) else { return }
+        withAnimation(Self.motion) { stickers = all }
+        sentCount += 1
+    }
+
+    func remove(_ sticker: Sticker) {
+        guard let all = try? StickerLibrary.remove(sticker) else { return }
+        withAnimation(Self.motion) { stickers = all }
     }
 
     /// Messages shown on screen since the last tick; they start vanishing from then.

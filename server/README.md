@@ -19,10 +19,11 @@ cargo test
 | --- | --- | --- |
 | `BIND` | `0.0.0.0:8080` | Listen address. |
 | `DATA` | `complice.json` | The data file. |
-| `PHOTOS` | `photos` | Folder for sealed photos. |
+| `PHOTOS` | `photos` | Folder for sealed photos, and (under `media/`) sealed stickers and GIFs, kept a week. |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_KEY` | unset | The APNs signing key (`APNS_KEY` is the .p8 PEM). Without all three, push notifications are off. |
 | `APNS_TOPIC` | `com.tchardonnens.complice` | Push topic: the app's bundle id. |
 | `SIGNUPS` | `open` | `closed`: a code the server doesn't know starts nothing. Invites and pending setup codes still work. |
+| `GIPHY_API_KEY` | unset | A GIPHY API key (free at developers.giphy.com). The server searches GIPHY and fetches GIFs for the app, so GIPHY never sees the phones. Without it, GIF and sticker search is off; GIFs from the phone's photos still work. |
 
 Production runs with `SIGNUPS=open`, so any new couple can set up. `SIGNUPS=closed` would serve only the
 couples already there.
