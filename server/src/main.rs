@@ -308,6 +308,29 @@ struct Metrics {
     /// result -> count: sent, gone (app deleted), failed, skipped (no device registered)
     pushes: std::sync::Mutex<BTreeMap<&'static str, u64>>,
     sockets: AtomicI64,
+    /// (method, route) -> latency histogram
+    durations: std::sync::Mutex<BTreeMap<(String, String), Histogram>>,
+}
+
+/// Upper bounds of the latency buckets, in seconds.
+const BUCKETS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+#[derive(Default)]
+struct Histogram {
+    /// Not cumulative: buckets[i] counts requests in (BUCKETS[i-1], BUCKETS[i]]; slower ones only reach count.
+    buckets: [u64; BUCKETS.len()],
+    sum: f64,
+    count: u64,
+}
+
+impl Histogram {
+    fn observe(&mut self, seconds: f64) {
+        if let Some(i) = BUCKETS.iter().position(|b| seconds <= *b) {
+            self.buckets[i] += 1;
+        }
+        self.sum += seconds;
+        self.count += 1;
+    }
 }
 
 impl Metrics {
@@ -412,7 +435,9 @@ async fn main() {
 async fn count_request(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let method = request.method().to_string();
     let route = request.extensions().get::<MatchedPath>().map_or("unmatched", |p| p.as_str()).to_string();
+    let start = std::time::Instant::now();
     let response = next.run(request).await;
+    app.metrics.durations.lock().unwrap().entry((method.clone(), route.clone())).or_default().observe(start.elapsed().as_secs_f64());
     *app.metrics.requests.lock().unwrap().entry((method, route, response.status().as_u16())).or_default() += 1;
     response
 }
@@ -457,6 +482,17 @@ fn render_metrics(store: &Store, m: &Metrics, data_bytes: u64, photo_bytes: u64,
     let _ = writeln!(out, "# HELP complice_requests_total HTTP requests by route and status.\n# TYPE complice_requests_total counter");
     for ((method, route, status), n) in m.requests.lock().unwrap().iter() {
         let _ = writeln!(out, "complice_requests_total{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {n}");
+    }
+    let _ = writeln!(out, "# HELP complice_request_duration_seconds Time to answer an HTTP request, by route.\n# TYPE complice_request_duration_seconds histogram");
+    for ((method, route), h) in m.durations.lock().unwrap().iter() {
+        let labels = format!("method=\"{method}\",route=\"{route}\"");
+        let mut seen = 0;
+        for (bound, n) in BUCKETS.iter().zip(h.buckets) {
+            seen += n;
+            let _ = writeln!(out, "complice_request_duration_seconds_bucket{{{labels},le=\"{bound}\"}} {seen}");
+        }
+        let _ = writeln!(out, "complice_request_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {}", h.count);
+        let _ = writeln!(out, "complice_request_duration_seconds_sum{{{labels}}} {}\ncomplice_request_duration_seconds_count{{{labels}}} {}", h.sum, h.count);
     }
     let _ = writeln!(out, "# HELP complice_pushes_total Push notifications by result.\n# TYPE complice_pushes_total counter");
     for (result, n) in m.pushes.lock().unwrap().iter() {
@@ -1552,6 +1588,9 @@ mod tests {
         let m = Metrics::default();
         m.push("sent");
         m.requests.lock().unwrap().insert(("POST".into(), "/inbox".into(), 204), 3);
+        for seconds in [0.003, 0.2, 30.0] {
+            m.durations.lock().unwrap().entry(("POST".into(), "/inbox".into())).or_default().observe(seconds);
+        }
         let text = render_metrics(&store, &m, 10, 20, true, false);
         for line in [
             "complice_couples{state=\"complete\"} 1",
@@ -1561,6 +1600,11 @@ mod tests {
             "complice_storage_bytes{kind=\"photos\"} 20",
             "complice_pushes_total{result=\"sent\"} 1",
             "complice_requests_total{method=\"POST\",route=\"/inbox\",status=\"204\"} 3",
+            "complice_request_duration_seconds_bucket{method=\"POST\",route=\"/inbox\",le=\"0.005\"} 1",
+            "complice_request_duration_seconds_bucket{method=\"POST\",route=\"/inbox\",le=\"0.25\"} 2",
+            "complice_request_duration_seconds_bucket{method=\"POST\",route=\"/inbox\",le=\"10\"} 2",
+            "complice_request_duration_seconds_bucket{method=\"POST\",route=\"/inbox\",le=\"+Inf\"} 3",
+            "complice_request_duration_seconds_count{method=\"POST\",route=\"/inbox\"} 3",
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
