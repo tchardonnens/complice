@@ -8,7 +8,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.78" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.79" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -155,6 +155,7 @@ targets:
       path: CompliceMac/CompliceMac.entitlements
       properties:
         com.apple.security.app-sandbox: true
+        com.apple.security.application-groups: [group.com.tchardonnens.complice] # where SecureChannel and sharedDefaults keep the state
         com.apple.security.network.client: true
         com.apple.security.network.server: true # Nearby: straight to the partner's phone
         com.apple.security.device.bluetooth: true
