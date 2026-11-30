@@ -12,7 +12,7 @@ struct CompliceApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView().tint(.ink)
+            LaunchReveal { RootView() }.tint(.ink)
         }
     }
 }
