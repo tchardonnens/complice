@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.71" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.74" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -41,7 +41,11 @@ targets:
         CFBundleDisplayName: Complice
         CFBundleVersion: $(CURRENT_PROJECT_VERSION) # tools/testflight.sh sets it per upload
         CFBundleShortVersionString: $(MARKETING_VERSION)
-        UILaunchScreen: {}
+        # The two hearts on black (Assets: LaunchLogo, LaunchBackground); LaunchReveal.swift opens from it.
+        UILaunchScreen:
+          UIImageName: LaunchLogo
+          UIColorName: LaunchBackground
+          UIImageRespectsSafeAreaInsets: false
         # complice://join?code=…, in the setup QR code: the Camera opens Complice with the code.
         CFBundleURLTypes:
           - CFBundleURLName: com.tchardonnens.complice
