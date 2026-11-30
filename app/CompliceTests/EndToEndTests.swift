@@ -67,6 +67,31 @@ final class EndToEndTests: XCTestCase {
         XCTAssertNotNil(try SecureChannel.status().photosOpened[p1])
     }
 
+    /// A link card's picture travels inside the encrypted message, and the server takes at most
+    /// 64 KB: a picture at LinkPreviews' 20 KB budget gets through, the ~58 KB ones of 0.0.82 didn't.
+    func testALinkCardWithItsPictureFitsTheServer() async throws {
+        be("Tom"); try await SecureChannel.publishKeys()
+        be("Bella"); try await SecureChannel.publishKeys()
+        let noise = { (count: Int) in Data((0..<count).map { _ in UInt8.random(in: 0...255) }) } // like JPEG: doesn't compress
+        let text = "Look https://example.com " + String(repeating: "a", count: 1_000)
+
+        var tooBig = ChatMessage(from: "Bella", text: text, at: .now)
+        tooBig.link = LinkPreview(url: "https://example.com", title: "Example", image: noise(58_000))
+        do {
+            try await SecureChannel.sendMessage(tooBig)
+            XCTFail("the server should refuse a message over 64 KB")
+        } catch {}
+
+        var fits = ChatMessage(from: "Bella", text: text, at: .now)
+        let picture = noise(20_000)
+        fits.link = LinkPreview(url: "https://example.com", title: "Example", site: "example.com", image: picture)
+        try await SecureChannel.sendMessage(fits)
+        be("Tom"); try await SecureChannel.receive()
+        let arrived = try XCTUnwrap(SecureChannel.status().messages.first { $0.id == fits.id })
+        XCTAssertEqual(arrived.link?.image, picture)
+        XCTAssertEqual(arrived.link?.title, "Example")
+    }
+
     func testWhatHasntArrivedCanBeTakenBack() async throws {
         be("Tom"); try await SecureChannel.publishKeys()
         be("Bella"); try await SecureChannel.publishKeys()

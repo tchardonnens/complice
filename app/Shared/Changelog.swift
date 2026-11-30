@@ -12,6 +12,7 @@ struct Release: Identifiable {
 /// Newest first, one patch per change until 0.1.0. A release adds its entry here and bumps MARKETING_VERSION in project.yml to match;
 /// ChangelogTests fails the build's tests when they differ.
 let changelog: [Release] = [
+    Release(version: "0.0.83", date: "2026-12-01", notes: ["A link with a big picture sends again, instead of failing with \"malformed message\": its card's picture is now made small enough to travel with the message."]),
     Release(version: "0.0.82", date: "2026-12-01", notes: ["Touch and hold a message for a new menu: big reactions above it, and + at the end to react with any emoji. An emoji you pick with + joins your reactions, replacing the defaults one by one.", "Links: tap one to open it, and a card shows its picture, title and site. Posts from X show who wrote them, their text and their photo. Your phone makes the card and sends it with the message, so your partner's phone never contacts the site.", "Your partner needs this version to see link cards; until then they see the link as before."]),
     Release(version: "0.0.81", date: "2026-11-30", notes: ["Stickers and GIFs: a tidier picker that shows more at once. GIFs sit three to a row, and From Photos is the first tile in both tabs, full size."]),
     Release(version: "0.0.80", date: "2026-11-30", notes: ["Complice for Mac: a bigger app icon that fills its space in the Dock."]),

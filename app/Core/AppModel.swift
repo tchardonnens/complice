@@ -568,8 +568,10 @@ final class AppModel {
         if pending.media == nil, pending.link == nil, let url = LinkPreviews.firstURL(in: pending.text),
            let preview = await LinkPreviews.make(for: url) {
             pending.link = preview
+            // Long text and a picture could still pass the server's 64 KB: then the card goes without it.
+            if let size = try? JSONEncoder().encode(pending).count, size > 40_000 { pending.link?.image = nil }
             if let i = messages.firstIndex(where: { $0.id == pending.id }) {
-                withAnimation(Self.motion) { messages[i].link = preview }
+                withAnimation(Self.motion) { messages[i].link = pending.link }
             }
         }
         // A sticker or GIF goes up first, so the message never arrives without it. It can't wait

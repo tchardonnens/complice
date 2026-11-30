@@ -97,17 +97,25 @@ enum LinkPreviews {
 
     // MARK: Picture
 
-    /// At most 600 pixels wide, so a preview adds tens of kilobytes to the message, not megabytes.
+    /// The picture's budget. The server takes an encrypted message of at most 64 KB, and the
+    /// picture is base64-encoded twice on the way (in the message, then as ciphertext), so 20 KB
+    /// here leaves room for the text.
+    static let imageBudget = 20_000
+
+    /// A JPEG of the picture within `imageBudget`, smaller and softer until it fits; nil if it can't.
     static func smallJPEG(_ data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 600,
-              ] as CFDictionary) else { return nil }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? out as Data : nil
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        for (side, quality) in [(600, 0.6), (480, 0.55), (360, 0.5), (280, 0.45)] {
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: side,
+            ] as CFDictionary) else { return nil }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            if CGImageDestinationFinalize(dest), out.length <= imageBudget { return out as Data }
+        }
+        return nil
     }
 }
