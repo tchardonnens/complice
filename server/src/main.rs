@@ -736,8 +736,9 @@ async fn sync(State(app): State<Arc<App>>, Extension(member): Extension<Member>)
         "thread": store.photos.get(code).cloned().unwrap_or_default(),
         "play": store.play.get(code).cloned().unwrap_or_default(),
         "prekeys": bundle_of(&store, code, me, member.device).map_or(0, |b| b.prekeys.len()),
-        // Which device this is, so an app that knows about devices can tell; older apps ignore it.
+        // Which device this is, and every device in the couple, for an app that sends to each; older apps ignore them.
         "device": member.device,
+        "devices": all_devices(&store, code),
     }))
 }
 
