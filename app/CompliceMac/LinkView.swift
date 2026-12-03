@@ -48,7 +48,7 @@ struct LinkView: View {
                 Image(nsImage: image)
                     .interpolation(.none)
                     .resizable()
-                    .frame(width: 240, height: 240)
+                    .frame(width: qrSide, height: qrSide)
             }
         }
         .padding(18)
@@ -57,6 +57,9 @@ struct LinkView: View {
         .overlay { if settingUp { RoundedRectangle(cornerRadius: 22).fill(.regularMaterial) } }
         .accessibilityLabel("QR code to link this Mac")
     }
+
+    /// The post-quantum key makes the code denser (about 137 squares a side instead of 41), so it's drawn larger.
+    private var qrSide: CGFloat { waiting.offer.quantumKey == nil ? 240 : 300 }
 
     private func step(_ n: Int, _ text: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -71,7 +74,9 @@ struct LinkView: View {
     private var qrImage: NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(waiting.offer.url.absoluteString.utf8)
-        filter.correctionLevel = "M"
+        // A code on a screen isn't scuffed or folded: low error correction keeps the denser
+        // post-quantum code at a size the iPhone's Camera reads easily.
+        filter.correctionLevel = waiting.offer.quantumKey == nil ? "M" : "L"
         guard let output = filter.outputImage, let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: output.extent.width, height: output.extent.height))
     }

@@ -8,7 +8,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.83" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.84" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -63,7 +63,7 @@ targets:
         NSBonjourServices: [_complice-near._tcp, _complice-near._udp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true # portrait-only; opts out of iPad multitasking, which App Store validation requires
-        ITSAppUsesNonExemptEncryption: false
+        ITSAppUsesNonExemptEncryption: true # the app encrypts end to end (Signal protocol, X-Wing linking): standard algorithms
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
@@ -173,7 +173,7 @@ targets:
         NSLocalNetworkUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
         NSBluetoothAlwaysUsageDescription: When there's no internet, Complice can send your messages straight to your partner's phone nearby.
         NSBonjourServices: [_complice-near._tcp, _complice-near._udp]
-        ITSAppUsesNonExemptEncryption: false
+        ITSAppUsesNonExemptEncryption: true # the app encrypts end to end (Signal protocol, X-Wing linking): standard algorithms
     settings:
       base:
         # The iPhone app's bundle id: one app on both (universal purchase), and the server's push topic fits both.
