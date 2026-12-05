@@ -127,7 +127,8 @@ struct PhotosTab: View {
                                               highlighted: highlighted == message.id, swiping: $swiping, sendSpace: sendSpace,
                                               onReply: { reply(to: message) }, onInfo: { info = message },
                                               onQuote: { jump(to: $0, with: proxy) },
-                                              onReact: { emoji in Task { await model.react(to: message, with: emoji) } })
+                                              onReact: { emoji in Task { await model.react(to: message, with: emoji) } },
+                                              onSendPhoto: { camera in typing = false; if camera { showCamera = true } else { showLibrary = true } })
                                     .id(entry.id)
                                     .onAppear { model.saw(message) }
                                     .transition(tileTransition(mine: message.from == model.me, flewIn: message.id == landed))
@@ -267,6 +268,9 @@ struct PhotosTab: View {
                     Button { showCamera = true } label: { Label("Camera", image: "ph.camera") }
                 }
                 Button { showLibrary = true } label: { Label("Photo Library", image: "ph.image") }
+                Divider()
+                Button { askForPhoto() } label: { Label("Ask for a Photo", image: "ph.hand") }
+                    .disabled(model.catchingUp != nil)
             } label: {
                 Image("ph.plus").resizable().frame(width: 22, height: 22).frame(width: 44, height: 44).glass(.circle)
             }
@@ -359,6 +363,14 @@ struct PhotosTab: View {
             return model.post(flying.text, id: flying.id, replyTo: flying.replyTo)
         }
         deliver(pending)
+    }
+
+    /// Asks my partner for a photo. Their phone shows it with a button that opens the camera.
+    private func askForPhoto() {
+        let replyTo = replyingTo?.id
+        withAnimation(AppModel.motion) { replyingTo = nil }
+        if sendSound { AudioServicesPlaySystemSound(1004) }
+        Task { await model.askForPhoto(replyTo: replyTo) }
     }
 
     /// Answering a message, as in Signal: the field opens with the message shown above it.
@@ -516,6 +528,8 @@ private struct MessageBubble: View {
     let onInfo: () -> Void
     let onQuote: (String) -> Void
     let onReact: (String) -> Void
+    /// Answers an ask for a photo: true for the camera, false for the library.
+    let onSendPhoto: (Bool) -> Void
     @State private var menuOpen = false
     /// Read here so the menu shows a newly picked emoji the next time it opens.
     @AppStorage(Reactions.key, store: sharedDefaults) private var savedReactions = ""
@@ -589,6 +603,8 @@ private struct MessageBubble: View {
     @ViewBuilder private var content: some View {
         if let item = message.shownMedia {
             MediaBubble(item: item, mine: mine, quote: quote, onQuote: onQuote)
+        } else if message.asksForPhoto {
+            PhotoAskBubble(from: message.from, mine: mine, first: first, last: last, onSend: onSendPhoto)
         } else if let link = message.link {
             VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
                 // A message that's only the link shows just its card.
@@ -769,6 +785,64 @@ private struct MediaBubble: View {
         .padding(.vertical, 5)
         .background(Color(.secondarySystemBackground), in: .capsule)
         .onTapGesture { if quote.text != nil { onQuote(quote.id) } }
+    }
+}
+
+/// An ask for a photo: a card with a camera, and on the partner's side a button to send one, which
+/// opens the camera (or Photos, where there's no camera or they choose it from the menu).
+private struct PhotoAskBubble: View {
+    @Environment(\.playMood) private var playMood
+    let from: String
+    let mine: Bool
+    let first: Bool
+    let last: Bool
+    let onSend: (Bool) -> Void
+
+    private var hasCamera: Bool { UIImagePickerController.isSourceTypeAvailable(.camera) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image("ph.camera").resizable().frame(width: 26, height: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(mine ? "You asked for a photo" : "\(from) asked for a photo").font(.subheadline.weight(.semibold))
+                    Text(mine ? "They can answer with one tap." : "Send one now?").font(.caption).opacity(0.75)
+                }
+            }
+            if !mine {
+                HStack(spacing: 8) {
+                    if hasCamera {
+                        Button { onSend(true) } label: { Label("Camera", image: "ph.camera").foregroundStyle(buttonText) }
+                    }
+                    Button { onSend(false) } label: { Label("Library", image: "ph.image").foregroundStyle(buttonText) }
+                }
+                .labelStyle(.titleAndIcon)
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .tint(playMood ? Color.play : Color.primary)
+            }
+        }
+        .foregroundStyle(textColor)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(fill, in: UnevenRoundedRectangle(
+            topLeadingRadius: !mine && !first ? 5 : 20, bottomLeadingRadius: !mine && !last ? 5 : 20,
+            bottomTrailingRadius: mine && !last ? 5 : 20, topTrailingRadius: mine && !first ? 5 : 20, style: .continuous))
+        .animation(AppModel.motion, value: playMood)
+    }
+
+    private var textColor: Color { mine ? (playMood ? Color.white : Color(.systemBackground)) : Color.primary }
+    private var buttonText: Color { playMood ? .white : Color(.systemBackground) }
+
+    private var fill: Color {
+        switch (mine, playMood) {
+        case (true, true): .play
+        case (true, false): .primary
+        case (false, true): Color.play.opacity(0.14)
+        case (false, false): Color(.secondarySystemBackground)
+        }
     }
 }
 

@@ -552,11 +552,18 @@ final class AppModel {
 
     /// Puts my message on screen at once, with whatever animation the caller wraps it in.
     /// `deliver` then sends it.
-    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil, media: Media? = nil) -> ChatMessage {
-        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo, media: media)
+    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil, media: Media? = nil, ask: String? = nil) -> ChatMessage {
+        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo, media: media, ask: ask)
         sendingIDs.insert(pending.id)
         messages.append(pending)
         return pending
+    }
+
+    /// Asks my partner for a photo: a message their build shows as a card with a button to send one,
+    /// and an older build as its text. Shown at once, like any message.
+    func askForPhoto(replyTo: String? = nil) async {
+        let pending = withAnimation(Self.motion) { post(ChatMessage.photoAskText, replyTo: replyTo, ask: ChatMessage.photoAsk) }
+        _ = await deliver(pending)
     }
 
     /// Sends a message `post` showed; takes it back if sending fails (the caller puts the text
