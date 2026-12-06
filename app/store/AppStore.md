@@ -57,11 +57,11 @@ What goes into App Store Connect for Complice (iOS). Screenshots and the preview
 **Screenshots (6.9")**, in this order. The first three show in search results.
 
 1. Just the two of you
-2. Play Mood
-3. No signal? Still talking
-4. View-once photos
-5. Share how you feel
-6. Encrypted end to end
+2. Make it last, together (Play Mood)
+3. No signal? Still talking (Bluetooth)
+4. Feel close all day (mood on the Lock Screen widget; `store/frames/mood-lockscreen.html`)
+5. Gone once seen (view-once photos)
+6. Even we can't read it (relay diagram and safety numbers; `store/frames/relay.html`)
 
 **What's New**: the newest entry of `Shared/Changelog.swift`.
 

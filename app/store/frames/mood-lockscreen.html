@@ -1,0 +1,65 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:1320px;height:2868px;overflow:hidden}
+body{background:linear-gradient(160deg,#ff6a88,#ff99ac 55%,#fcb69f);font-family:-apple-system,"SF Pro Rounded",sans-serif,"Apple Color Emoji";color:#fff;position:relative}
+h1{font-size:112px;line-height:1.05;margin:190px 90px 0;text-align:center;letter-spacing:-2px;font-weight:800}
+p.sub{font-size:54px;margin:36px 110px 0;text-align:center;opacity:.9;font-weight:500}
+.phone{position:absolute;top:530px;left:124px;width:1000px;padding:26px;border-radius:150px;background:#000;
+  box-shadow:0 0 0 11px #9a9792,0 0 0 13px #6e6b67,0 50px 120px 20px rgba(0,0,0,.45)}
+.screen{position:relative;width:1000px;height:2173px;border-radius:124px;overflow:hidden;
+  background:radial-gradient(900px 700px at 20% 15%,#ffb199 0,transparent 70%),
+    radial-gradient(900px 900px at 90% 60%,#c2185b 0,transparent 70%),
+    radial-gradient(800px 800px at 10% 95%,#5b2a86 0,transparent 70%),
+    linear-gradient(170deg,#ff8a7a,#d63d6e 55%,#4a1f6e)}
+.island{position:absolute;top:51px;left:50%;width:286px;height:84px;margin-left:-143px;border-radius:42px;background:#000;z-index:3}
+.btn{position:absolute;width:12px;border-radius:6px;background:linear-gradient(90deg,#6e6b67,#a9a6a1)}
+.status{position:absolute;top:58px;left:0;right:0;height:70px}
+.status .l{position:absolute;left:110px;top:6px;font-size:40px;font-weight:600}
+.status .r{position:absolute;right:92px;top:12px;display:flex;gap:14px;align-items:center}
+.date{position:absolute;top:250px;width:100%;text-align:center;font-size:50px;font-weight:600;opacity:.92}
+.time{position:absolute;top:290px;width:100%;text-align:center;font-size:290px;font-weight:700;letter-spacing:-6px;line-height:1;
+  color:rgba(255,255,255,.93)}
+/* accessoryCircular: the widget body is Text(emoji) at 32 pt, no background; Lock Screen renders it vibrant (desaturated). */
+.widget{position:absolute;top:610px;left:50%;margin-left:-82px;width:164px;height:164px;display:flex;align-items:center;justify-content:center}
+.vib{font-size:74px;filter:grayscale(1) brightness(1.55) contrast(.85);opacity:.92}
+.notif{position:absolute;top:1240px;left:40px;right:40px;padding:34px 36px;border-radius:56px;background:rgba(255,255,255,.28);
+  backdrop-filter:blur(30px);-webkit-backdrop-filter:blur(30px);display:flex;gap:30px;align-items:center;color:#fff}
+.notif img{width:96px;height:96px;border-radius:22px}
+.notif b{font-size:40px;display:block}.notif span{font-size:40px;opacity:.95}
+.notif .when{position:absolute;right:40px;top:36px;font-size:34px;opacity:.75}
+.qa{position:absolute;bottom:110px;width:112px;height:112px;border-radius:56px;background:rgba(0,0,0,.25);backdrop-filter:blur(20px)}
+.home{position:absolute;bottom:24px;left:50%;width:330px;margin-left:-165px;height:12px;border-radius:6px;background:#fff}
+/* magnifier: an illustration of the real widget, enlarged */
+.leader{position:absolute;left:722px;top:1250px;width:180px;height:6px;background:#fff;transform-origin:0 0;transform:rotate(27deg);
+  box-shadow:0 4px 14px rgba(0,0,0,.25);border-radius:3px}
+.loupe{position:absolute;left:870px;top:1180px;width:360px;height:360px;border-radius:50%;border:10px solid #fff;overflow:hidden;
+  box-shadow:0 30px 70px rgba(0,0,0,.35);background:linear-gradient(170deg,#e9567a,#c2185b);display:flex;align-items:center;justify-content:center}
+.loupe .vib{font-size:190px}
+.tag{position:absolute;left:840px;top:1570px;width:420px;text-align:center;font-size:44px;font-weight:700;text-shadow:0 2px 14px rgba(0,0,0,.25)}
+.card{position:absolute;left:70px;top:2060px;width:1180px;height:338px;border-radius:52px;overflow:hidden;
+  background:url(../5-mood.png) -50px -572px/1320px 2868px;box-shadow:0 40px 90px rgba(0,0,0,.35)}
+.cardtag{position:absolute;left:110px;top:1990px;font-size:40px;font-weight:700;background:#fff;color:#d63d6e;padding:12px 30px;border-radius:40px;
+  box-shadow:0 10px 30px rgba(0,0,0,.2);z-index:2}
+.e{font-family:"Apple Color Emoji"}</style></head><body>
+<h1>Feel close all day</h1>
+<p class="sub">Their mood, right on your Lock Screen.</p>
+<div class="phone"><div class="screen">
+  <div class="status"><div class="r">
+    <svg width="52" height="32" viewBox="0 0 52 32"><g fill="#fff"><rect x="0" y="22" width="9" height="10" rx="2"/><rect x="14" y="15" width="9" height="17" rx="2"/><rect x="28" y="8" width="9" height="24" rx="2"/><rect x="42" y="0" width="9" height="32" rx="2"/></g></svg>
+    <svg width="66" height="32" viewBox="0 0 66 32"><rect x="1" y="1" width="56" height="30" rx="9" fill="none" stroke="#fff" stroke-width="2.5" opacity=".6"/><rect x="5" y="5" width="48" height="22" rx="6" fill="#fff"/><rect x="60" y="11" width="4" height="10" rx="2" fill="#fff" opacity=".6"/></svg>
+  </div></div>
+  <div class="date">Sunday 6 December</div>
+  <div class="time">9:41</div>
+  <div class="widget"><span class="vib"><span class="e">🥰</span></span></div>
+  <div class="notif"><img src="icon.png"><div><b>Complice</b><span><span class="e">💬</span> Emma sent you a message</span></div><div class="when">now</div></div>
+  <div class="qa" style="left:110px"></div><div class="qa" style="right:110px"></div>
+  <div class="home"></div>
+</div><div class="island"></div>
+<div class="btn" style="left:-25px;top:390px;height:80px"></div><div class="btn" style="left:-25px;top:540px;height:150px"></div>
+<div class="btn" style="left:-25px;top:720px;height:150px"></div><div class="btn" style="right:-25px;top:560px;height:240px"></div>
+<div class="btn" style="right:-25px;top:1150px;height:190px"></div></div>
+<div class="leader"></div>
+<div class="loupe"><span class="vib"><span class="e">🥰</span></span></div>
+<div class="tag">Emma’s mood</div>
+<div class="cardtag">In Complice</div>
+<div class="card"></div>
+</body></html>
