@@ -43,7 +43,7 @@ What goes into App Store Connect for Complice (iOS). The header (`store/frames/h
 > Chat, react, reply, send stickers and GIFs. Messages vanish 30 seconds after they've been seen.
 >
 > SHARE HOW YOU FEEL
-> Pick a mood and add a note. It shows up in the app and on your partner's home screen widget.
+> Pick a mood and add a note. It shows up in the app and in your partner's Home Screen and Lock Screen widgets.
 >
 > PRIVATE BY DESIGN
 > Everything is encrypted end to end with the Signal Protocol, including its post-quantum protection. Our server only relays data it can't read. No email, no phone number, no ads, no tracking. Compare safety numbers to check that it's really them.
