@@ -503,12 +503,16 @@ struct SettingsView: View {
             }
             .confirmationDialog("Leave this couple?", isPresented: $confirmLeave, titleVisibility: .visible) {
                 Button("Leave Couple", role: .destructive) {
-                    dismiss()
-                    try? SecureChannel.reset()
-                    code = ""
+                    Task {
+                        // An older server answers 404 and an offline phone can't reach it: this phone still forgets everything.
+                        try? await API.leave()
+                        dismiss()
+                        try? SecureChannel.reset()
+                        code = ""
+                    }
                 }
             } message: {
-                Text("This phone forgets its keys and your conversation. To rejoin, you'll need a new invite from your partner.")
+                Text("This phone forgets its keys and your conversation, and the server deletes everything it keeps about this phone. To rejoin, you'll need a new invite from your partner.")
             }
         }
     }
