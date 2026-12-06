@@ -30,7 +30,7 @@ final class AppModel {
     /// banner offers it. Looking again takes a Retry or reopening the app, not the automatic retries.
     var connectionProblem: String? {
         didSet {
-            if connectionProblem == nil { nearby.stop() } else if oldValue == nil { nearby.look() }
+            if connectionProblem == nil { nearby.quiet() } else if oldValue == nil { nearby.look() }
         }
     }
     let nearby = Nearby()
@@ -295,6 +295,7 @@ final class AppModel {
     /// couple changed. Reconnects with backoff; returns when the calling task is cancelled.
     func stayLive() async {
         defer { nearby.stop() } // iOS ends the link in the background anyway
+        nearby.listen() // findable while open, for when the partner's phone is the one offline
         if connectionProblem != nil { nearby.look() } // still offline from before: back in the app, look again
         var backoff = 1.0
         while !Task.isCancelled {
@@ -613,6 +614,8 @@ final class AppModel {
             // No server and no phone nearby: it waits here and goes on its own when either is back.
             guard (try? SecureChannel.enqueue(pending)) != nil else { return false }
             showLocal()
+            // Say so and look for their phone now, without waiting for a refresh to fail.
+            if connectionProblem == nil { connectionProblem = describe(error) } else { nearby.look() }
             Task { await flushOutbox() } // in case the connection is already back
             return true
         } catch {
