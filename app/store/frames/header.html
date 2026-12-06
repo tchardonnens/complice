@@ -1,20 +1,26 @@
 <!DOCTYPE html><html><head><meta charset="utf-8"><style>
-/* Product page header, 5244x2950. Key content stays in the middle 3840x1646 band, which search results crop to. */
+/* Product page header, 5244x2950. No text of our own: the name and icon sit right under it. A real Complice
+   conversation (bubbles as the app draws them, the words from the screenshots) fills the centre, the part every
+   crop keeps; the iPhone product page shows about 2900x1900 of the middle, its buttons over the top. */
 html,body{margin:0;width:5244px;height:2950px;overflow:hidden}
-body{background:linear-gradient(120deg,#ff6a88,#e8457c 40%,#7f5af0 75%,#3d8bfd);font-family:-apple-system,"SF Pro Rounded",sans-serif;color:#fff;position:relative}
-.text{position:absolute;left:820px;top:1040px;width:1500px}
-h1{font-size:260px;margin:0;letter-spacing:-6px;font-weight:800;line-height:1}
-p{font-size:104px;margin:50px 0 0;font-weight:600;opacity:.92;line-height:1.2}
-.tags{margin-top:70px;display:flex;gap:30px;flex-wrap:wrap}
-.tag{font-size:64px;font-weight:600;padding:22px 48px;border-radius:60px;background:rgba(255,255,255,.18);border:3px solid rgba(255,255,255,.35)}
-.phone{position:absolute;width:640px;padding:17px;border-radius:98px;background:#000;
-  box-shadow:0 0 0 9px #9a9792,0 0 0 11px #6e6b67,0 60px 140px 20px rgba(0,0,0,.4)}
-.phone img{display:block;width:640px;border-radius:80px}
-.island{position:absolute;top:33px;left:50%;width:184px;height:54px;margin-left:-92px;border-radius:27px;background:#000}
+body{position:relative;background:linear-gradient(135deg,#ff7a8a 0%,#e8457c 38%,#a24ff0 72%,#5a6cff 100%);
+  font-family:-apple-system,"SF Pro Text",sans-serif}
+.blob{position:absolute;border-radius:50%;filter:blur(170px)}
+.chat{position:absolute;left:1522px;top:1330px;width:2200px;display:flex;flex-direction:column;gap:36px}
+.b{font-size:104px;line-height:1.15;padding:36px 64px;border-radius:94px;max-width:2000px;width:max-content;
+  box-shadow:0 40px 110px rgba(70,0,70,.28)}
+.in{background:#fff;color:#111;align-self:flex-start}
+.out{background:#111;color:#fff;align-self:flex-end}
+.play{background:#c2185b;color:#fff;align-self:flex-end}
+.e{font-family:"Apple Color Emoji"}
 </style></head><body>
-<div class="text"><h1>Complice</h1><p>A private messenger<br>for the two of you.</p>
-<div class="tags"><div class="tag">Play Mood</div><div class="tag">Works offline</div><div class="tag">Encrypted</div></div></div>
-<div class="phone" style="left:2330px;top:860px;transform:rotate(-6deg)"><img src="../2-play.png"><div class="island"></div></div>
-<div class="phone" style="left:3060px;top:720px"><img src="../1-chat.png"><div class="island"></div></div>
-<div class="phone" style="left:3790px;top:860px;transform:rotate(6deg)"><img src="../3-nearby.png"><div class="island"></div></div>
+<div class="blob" style="left:800px;top:200px;width:1600px;height:1600px;background:#ffb199;opacity:.55"></div>
+<div class="blob" style="left:3100px;top:1300px;width:1800px;height:1800px;background:#7f5af0;opacity:.6"></div>
+<div class="blob" style="left:2200px;top:-600px;width:1200px;height:1200px;background:#ffd6e0;opacity:.4"></div>
+<div class="chat">
+  <div class="b in">Morning <span class="e">☀️</span> slept well?</div>
+  <div class="b out">Like a baby <span class="e">😴</span> dreamt of you</div>
+  <div class="b in">Missed you <span class="e">🥰</span></div>
+  <div class="b play">Nothing vanishes tonight <span class="e">😏</span></div>
+</div>
 </body></html>
