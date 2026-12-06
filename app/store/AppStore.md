@@ -1,6 +1,6 @@
 # App Store listing
 
-What goes into App Store Connect for Complice (iOS). Screenshots and the preview come from
+What goes into App Store Connect for Complice (iOS). The header (`store/frames/header.html`, 5244x2950), screenshots and the preview come from
 `tools/store-shots.sh`, `tools/store-frames.sh` and `tools/store-preview.sh`.
 
 ## App Information
@@ -100,8 +100,10 @@ Sign-in required: **No** (there is no account). The notes below give the reviewe
 > 2. Choose "I Have a Code" and enter: REVIEW_CODE
 > 3. Alex joins your chat within seconds and greets you. Alex answers every message, opens the photos you send, and sends a photo when you tap ＋ › Ask for a Photo.
 >
+> Play Mood: tap ∞ at the top right and invite Alex. Alex joins within seconds; nothing vanishes until you end it.
+>
 > If you reinstall the app, join again with the same code: your new install replaces the old one. If you keep the same name after a reinstall, send Alex a message first.
 >
 > Deleting data: Settings › Leave Couple deletes this phone's data from our server.
 >
-> Encryption: messages use the Signal Protocol (libsignal). Notifications are optional. Bluetooth and local network are used only to send messages to the partner's phone nearby when there is no internet.
+> Encryption: messages use the Signal Protocol (libsignal). Notifications are optional. Bluetooth and local network are used only to send messages to the partner's phone nearby when there is no internet; trying it needs two iPhones near each other with no internet.
