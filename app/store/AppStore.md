@@ -21,7 +21,7 @@ What goes into App Store Connect for Complice (iOS). Screenshots and the preview
 
 **Promotional text (170)**
 
-> A private space for the two of you: messages, view-once photos and moods, encrypted end to end with the Signal Protocol.
+> Just the two of you. Play Mood keeps everything until you both say stop, and with no signal, messages go phone to phone by Bluetooth. Encrypted end to end.
 
 **Description**
 
@@ -30,29 +30,38 @@ What goes into App Store Connect for Complice (iOS). Screenshots and the preview
 > JUST THE TWO OF YOU
 > No contacts, no groups, no feed. Pair your phones once with a code and Complice is your shared space.
 >
-> MESSAGES THAT DON'T LINGER
-> Chat, react, reply, send stickers and GIFs. Messages vanish 30 seconds after they've been seen.
+> PLAY MOOD
+> Normally, messages vanish 30 seconds after they've been seen and photos can be opened once. Invite your partner to Play Mood: once you both agree, nothing vanishes until one of you ends it. Photos can be viewed again, and the newest one fills the background of your conversation. End it, and its messages and opened photos vanish.
+>
+> NO SIGNAL? STILL TALKING
+> On a plane, in the metro, at a festival: when there's no internet, Complice finds your partner's phone nearby and sends your messages straight to it over Bluetooth or Wi-Fi, still encrypted end to end. Messages written offline wait on your phone and leave by themselves as soon as a way opens.
 >
 > VIEW-ONCE PHOTOS
-> Send a photo that disappears once it's opened, or ask your partner for one with a single tap.
+> Send a photo that disappears once it's opened, or ask your partner for one with a single tap. Photos stay blank in screenshots and screen recordings.
+>
+> MESSAGES THAT DON'T LINGER
+> Chat, react, reply, send stickers and GIFs. Messages vanish 30 seconds after they've been seen.
 >
 > SHARE HOW YOU FEEL
 > Pick a mood and add a note. It shows up in the app and on your partner's home screen widget.
 >
-> PLAY MOOD
-> When you both agree, messages and photos stay until you end it.
->
 > PRIVATE BY DESIGN
 > Everything is encrypted end to end with the Signal Protocol, including its post-quantum protection. Our server only relays data it can't read. No email, no phone number, no ads, no tracking. Compare safety numbers to check that it's really them.
->
-> WORKS WITHOUT INTERNET
-> Nearby, Complice can send messages straight to your partner's phone over Bluetooth and Wi-Fi.
 >
 > Complice is open source: github.com/tchardonnens/complice
 
 **Keywords (100)**
 
-> couple,partner,boyfriend,girlfriend,love,private,encrypted,messenger,relationship,mood,widget,photos
+> couple,partner,boyfriend,girlfriend,love,private,encrypted,messenger,offline,bluetooth,mood,photos
+
+**Screenshots (6.9")**, in this order. The first three show in search results.
+
+1. Just the two of you
+2. Play Mood
+3. No signal? Still talking
+4. View-once photos
+5. Share how you feel
+6. Encrypted end to end
 
 **What's New**: the newest entry of `Shared/Changelog.swift`.
 
