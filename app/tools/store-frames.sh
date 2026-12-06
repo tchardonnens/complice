@@ -13,8 +13,16 @@ html,body{margin:0;width:1320px;height:2868px;overflow:hidden}
 body{background:$4;font-family:-apple-system,"SF Pro Rounded",sans-serif;color:#fff;display:flex;flex-direction:column;align-items:center}
 h1{font-size:112px;line-height:1.05;margin:190px 90px 0;text-align:center;letter-spacing:-2px;font-weight:800}
 p{font-size:54px;margin:36px 110px 0;text-align:center;opacity:.85;font-weight:500}
-img{position:absolute;top:540px;width:1040px;border-radius:84px;box-shadow:0 40px 120px rgba(0,0,0,.45);border:14px solid #111}
-</style></head><body><h1>$2</h1><p>$3</p><img src="../$1.png"></body></html>
+/* An iPhone 16 Pro Max at 1000 px of screen (2.27 px a point): titanium edge, bezel, Dynamic Island, buttons. */
+.phone{position:absolute;top:530px;left:124px;width:1000px;padding:26px;border-radius:150px;background:#000;
+  box-shadow:0 0 0 11px #9a9792,0 0 0 13px #6e6b67,0 50px 120px 20px rgba(0,0,0,.45)}
+.phone img{display:block;width:1000px;border-radius:124px}
+.island{position:absolute;top:51px;left:50%;width:286px;height:84px;margin-left:-143px;border-radius:42px;background:#000}
+.btn{position:absolute;width:12px;border-radius:6px;background:linear-gradient(90deg,#6e6b67,#a9a6a1)}
+</style></head><body><h1>$2</h1><p>$3</p><div class="phone"><img src="../$1.png"><div class="island"></div>
+<div class="btn" style="left:-25px;top:390px;height:80px"></div><div class="btn" style="left:-25px;top:540px;height:150px"></div>
+<div class="btn" style="left:-25px;top:720px;height:150px"></div><div class="btn" style="right:-25px;top:560px;height:240px"></div>
+<div class="btn" style="right:-25px;top:1150px;height:190px"></div></div></body></html>
 HTML
   "$CHROME" --headless --disable-gpu --hide-scrollbars --force-device-scale-factor=1 --window-size=1320,2868 \
     --screenshot="$DIR/framed/$1.png" "file://$DIR/framed/$1.html" 2>/dev/null
