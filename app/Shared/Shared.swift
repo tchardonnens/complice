@@ -42,10 +42,21 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// A preview of the first link in `text`, made on the sender's phone, so the partner's phone never
     /// contacts the site. Older builds don't know this key and show the text, link included.
     var link: LinkPreview? = nil
+    /// What the sender asks the partner for: "photo" for now. A string, so a kind a later build adds
+    /// still decodes. Older builds don't know this key and show `text`, which asks in plain words.
+    var ask: String? = nil
+
+    static let photoAsk = "photo"
+    /// What an ask for a photo says, on every build: older ones show just this.
+    static let photoAskText = "📸 Can you send me a photo?"
+
+    /// A request for a photo, which this build draws as a card with a way to answer it.
+    var asksForPhoto: Bool { ask == Self.photoAsk && shownMedia == nil }
 
     /// What the message says in a quote, the reply bar or VoiceOver: the text, or what was sent.
     var summary: String {
-        switch media?.kind {
+        if asksForPhoto { return "Asked for a photo" }
+        return switch media?.kind {
         case Media.gif: "GIF"
         case Media.sticker: "Sticker"
         default: text // none, or a kind from a newer build: its text says what it is
