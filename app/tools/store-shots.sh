@@ -10,15 +10,26 @@ WORK=$(mktemp -d)
 rm -rf "$OUT" && mkdir -p "$OUT"
 
 (cd ../server && cargo build -q)
-BIND=127.0.0.1:8098 METRICS_BIND=127.0.0.1:9198 DATA="$WORK/store.json" PHOTOS="$WORK/photos" ../server/target/debug/complice-server >"$WORK/server.log" 2>&1 &
+# The server is down while $OUT/.offline exists, so StoreShots can go offline and back with the app open.
+(
+  while :; do
+    if [ ! -f "$OUT/.offline" ]; then
+      BIND=127.0.0.1:8098 METRICS_BIND=127.0.0.1:9198 DATA="$WORK/store.json" PHOTOS="$WORK/photos" ../server/target/debug/complice-server >>"$WORK/server.log" 2>&1 &
+      pid=$!
+      while [ ! -f "$OUT/.offline" ]; do sleep 0.3; done
+      kill $pid; wait $pid || true
+    fi
+    sleep 0.3
+  done
+) &
 SERVER=$!
 CODE="shots-$(openssl rand -hex 8)"
 COMPLICE_DEMO_DIR="$WORK/emma" COMPLICE_DEMO_CODE="$CODE" COMPLICE_SERVER=http://127.0.0.1:8098 \
   COMPLICE_DEMO_NAME=Emma COMPLICE_DEMO_GREETING="Morning ☀️ slept well?" \
-  COMPLICE_DEMO_REPLIES="Missed you 🥰|Yes! Let's do our place at 8 🕯️|❤️|😘|Can't wait" \
+  COMPLICE_DEMO_REPLIES="Missed you 🥰|Yes! Let's do our place at 8 🕯️|Only for you 😘|❤️|🥰" \
   tools/demo-partner.sh >"$WORK/emma.log" 2>&1 &
 EMMA=$!
-trap 'kill $SERVER $EMMA 2>/dev/null; pkill -f CompliceDemoPartner 2>/dev/null; true' EXIT
+trap 'touch "$OUT/.offline"; sleep 1; rm -f "$OUT/.offline"; kill $SERVER $EMMA 2>/dev/null; pkill -f CompliceDemoPartner 2>/dev/null; true' EXIT
 until grep -q "demo partner" "$WORK/emma.log" 2>/dev/null; do sleep 1; done
 
 UDID=$(xcrun simctl list devices available | grep "$DEVICE (" | head -1 | grep -oE '[0-9A-F-]{36}')

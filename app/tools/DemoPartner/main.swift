@@ -39,11 +39,18 @@ let notes = UserDefaults(suiteName: dir.appending(path: "notes").path)!
 
 func log(_ text: String) { print(ISO8601DateFormatter().string(from: .now), text) }
 
+var photosSent = 0
 func photo() -> Data {
     let (w, h) = (900, 1200)
     let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-    let colors = [CGColor(red: 1, green: 0.45, blue: 0.45, alpha: 1), CGColor(red: 0.45, green: 0.35, blue: 0.95, alpha: 1)]
+    // A different sky each time, so two photos in a row don't look the same.
+    let palettes: [[CGColor]] = [
+        [CGColor(red: 1, green: 0.45, blue: 0.45, alpha: 1), CGColor(red: 0.45, green: 0.35, blue: 0.95, alpha: 1)],
+        [CGColor(red: 1, green: 0.75, blue: 0.35, alpha: 1), CGColor(red: 0.95, green: 0.3, blue: 0.55, alpha: 1)],
+    ]
+    let colors = palettes[photosSent % palettes.count]
+    photosSent += 1
     let gradient = CGGradient(colorsSpace: nil, colors: colors as CFArray, locations: nil)!
     ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: w, y: h), options: [])
     ctx.setFillColor(CGColor(gray: 1, alpha: 0.9))
@@ -69,6 +76,11 @@ var lastInvite = Date.distantPast
     }
     let sync = try await API.sync()
     _ = try await SecureChannel.receive(sync.inbox)
+    if sync.play.state == "requested", sync.play.by != me {
+        try await API.startPlay()
+        log("joined Play Mood")
+    }
+    let playing = sync.play.state != "off"
     if try SecureChannel.status().identityChanged {
         try SecureChannel.acceptNewIdentity()
         nextReply = 0
@@ -111,7 +123,7 @@ var lastInvite = Date.distantPast
             // The tips once, in order, then the last three in turn.
             let text = nextReply < replies.count ? replies[nextReply] : replies[replies.count - 3 + (nextReply - replies.count) % 3]
             nextReply += 1
-            try await SecureChannel.sendMessage(ChatMessage(from: me, text: text, at: .now))
+            try await SecureChannel.sendMessage(ChatMessage(from: me, text: text, at: .now, play: playing))
             log("replied")
         }
     }

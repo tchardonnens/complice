@@ -14,7 +14,8 @@ final class StoreShots: XCTestCase {
         }
         self.dir = dir
         app = XCUIApplication()
-        app.launchArguments = ["-name", "Tom", "-code", code, "-server", server, "-setupPending", "NO", "-tab", "1"]
+        let online = ["-name", "Tom", "-code", code, "-server", server, "-setupPending", "NO", "-tab", "1"]
+        app.launchArguments = online + ["-storeShotsNearby", "YES"]
         app.launch()
 
         let notify = app.buttons["Turn On Notifications"]
@@ -33,26 +34,66 @@ final class StoreShots: XCTestCase {
         hideKeyboard()
         shot("1-chat")
 
-        app.buttons["Send a Photo"].tap()
-        let ask = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Ask for a Photo'")).firstMatch
-        XCTAssertTrue(ask.waitForExistence(timeout: 5))
-        ask.tap()
+        // Offline, with Emma's phone in range. The server goes down (tools/store-shots.sh); the link
+        // itself is staged (storeShotsNearby), as the Simulator has no Bluetooth peer.
+        let offline = URL(filePath: "\(dir)/.offline")
+        try Data().write(to: offline)
+        waitForText("Connected to Emma")
+        pause(1)
+        shot("3-nearby")
+        try FileManager.default.removeItem(at: offline)
+        pause(2)
+        XCUIDevice.shared.press(.home) // back in the app, it reconnects at once
+        pause(1)
+        app.activate()
+        waitForGone("Connected to Emma")
+
+        app.buttons["Play Mood"].tap()
+        tapButton("Invite Emma")
+        pause(8) // Emma joins
+        send("Nothing vanishes tonight 😏")
+        waitForText("Only for you")
         hideKeyboard()
+        shot("2-play")
+
+        app.buttons["Play Mood"].tap()
+        tapButton("End Play Mood")
+        tapButton("End Play Mood") // confirms
+        pause(2)
+        askForPhoto()
         waitForText("Tap to view") // Emma answers with a photo
         pause(1)
-        shot("2-photo")
+        shot("4-photo")
 
-        hideKeyboard()
         app.tabBars.buttons["Mood"].tap()
         pause(2)
-        shot("3-mood")
+        shot("5-mood")
 
         app.buttons["Settings"].tap()
         let safety = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Safety Number'")).firstMatch
         XCTAssertTrue(safety.waitForExistence(timeout: 5))
         safety.tap()
         pause(1.5)
-        shot("4-safety")
+        shot("6-safety")
+    }
+
+    private func tapButton(_ label: String) {
+        let button = app.buttons[label].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 5), "no \(label)")
+        button.tap()
+    }
+
+    private func waitForGone(_ part: String) {
+        let gone = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", part)).firstMatch.waitForNonExistence(timeout: 30)
+        XCTAssertTrue(gone, "still \(part)")
+    }
+
+    private func askForPhoto() {
+        app.buttons["Send a Photo"].tap()
+        let ask = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Ask for a Photo'")).firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 5))
+        ask.tap()
+        hideKeyboard()
     }
 
     private func send(_ text: String) {

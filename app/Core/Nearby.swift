@@ -7,7 +7,8 @@ import MultipeerConnectivity
 @MainActor @Observable
 final class Nearby: NSObject {
     enum State: Equatable {
-        case off, looking, found, connecting, connected
+        /// `listening`: open and online, findable by the partner's phone when it's the one offline.
+        case off, listening, looking, found, connecting, connected
     }
 
     private(set) var state = State.off
@@ -30,20 +31,8 @@ final class Nearby: NSObject {
     private static let lookFor: Duration = .seconds(120)
     @ObservationIgnored private var giveUp: Task<Void, Never>?
 
-    /// Looks for the partner's phone for two minutes (again, if already looking); needs a partner
-    /// whose keys this phone has. Found or connected, it keeps going.
-    func look() {
-        start()
-        guard state == .looking else { return }
-        giveUp?.cancel()
-        giveUp = Task {
-            try? await Task.sleep(for: Self.lookFor)
-            guard !Task.isCancelled, self.state == .looking else { return }
-            self.stop()
-        }
-    }
-
-    private func start() {
+    /// While the app is open: lets the partner's phone find this one and connect, without looking itself.
+    func listen() {
         guard state == .off, let token = try? SecureChannel.nearbyToken() else { return }
         self.token = token
         let session = MCSession(peer: me, securityIdentity: nil, encryptionPreference: .required)
@@ -54,8 +43,40 @@ final class Nearby: NSObject {
         browser.delegate = self
         (self.session, self.advertiser, self.browser) = (session, advertiser, browser)
         advertiser.startAdvertisingPeer()
-        browser.startBrowsingForPeers()
-        state = .looking
+        state = .listening
+    }
+
+    /// Looks for the partner's phone for two minutes (again, if already looking); needs a partner
+    /// whose keys this phone has. Found or connected, it keeps going.
+    func look() {
+        #if DEBUG
+        // The Simulator has no partner phone in range: the App Store screenshots stage the link (StoreShots).
+        if UserDefaults.standard.bool(forKey: "storeShotsNearby") { state = .connected; return }
+        #endif
+        listen()
+        if state == .listening {
+            browser?.startBrowsingForPeers()
+            browsing = true
+            state = .looking
+        }
+        guard state == .looking else { return }
+        giveUp?.cancel()
+        giveUp = Task {
+            try? await Task.sleep(for: Self.lookFor)
+            guard !Task.isCancelled, self.state == .looking else { return }
+            self.quiet()
+        }
+    }
+
+    @ObservationIgnored private var browsing = false
+
+    /// Stops looking (back online, or two minutes without finding them) but stays findable, and
+    /// keeps a link that's up: the partner's phone may still be offline.
+    func quiet() {
+        giveUp?.cancel()
+        if browsing { browser?.stopBrowsingForPeers() }
+        browsing = false
+        if [.looking, .found].contains(state) { (partner, state) = (nil, .listening) }
     }
 
     func stop() {
@@ -64,6 +85,7 @@ final class Nearby: NSObject {
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session?.disconnect()
+        browsing = false
         (session, advertiser, browser, partner, token) = (nil, nil, nil, nil, nil)
         state = .off
     }
@@ -119,7 +141,7 @@ extension Nearby: MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDeleg
                                 withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         Task { @MainActor in
             guard let token = self.token, context == Data(token.utf8), let session = self.session,
-                  [.looking, .found].contains(self.state)
+                  [.listening, .looking, .found].contains(self.state)
             else { return invitationHandler(false, nil) }
             self.partner = peer
             self.state = .connecting
@@ -134,7 +156,8 @@ extension Nearby: MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDeleg
             case .connected:
                 self.state = .connected
                 self.onConnected?()
-            case .notConnected: self.state = .found // still in range as far as we know: Connect again (lostPeer says otherwise)
+            // Looking: still in range as far as we know, Connect again (lostPeer says otherwise).
+            case .notConnected: self.state = self.browsing ? .found : .listening
             default: break
             }
         }
