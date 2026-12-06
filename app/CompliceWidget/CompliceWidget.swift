@@ -36,6 +36,7 @@ struct MoodView: View {
     var body: some View {
         if family == .accessoryCircular {
             Text(entry.newPhotos > 0 ? "📸" : entry.mood?.mood ?? "💌").font(.system(size: 32))
+                .accessibilityLabel(spoken)
         } else if let mood = entry.mood {
             VStack(spacing: 2) {
                 photoBadge
@@ -45,17 +46,36 @@ struct MoodView: View {
                 Text(mood.from).font(.caption).foregroundStyle(.secondary)
                 Text(mood.at, style: .relative).font(.caption2).foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(spoken)
         } else {
             VStack {
                 photoBadge
                 Text("💌").font(.system(size: 48))
                 Text("No mood yet").font(.caption).foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(spoken)
         }
     }
 }
 
 extension MoodView {
+    /// What VoiceOver reads: the mood in words rather than the emoji's own name, then the note.
+    var spoken: String {
+        var parts: [String] = []
+        if entry.newPhotos > 0 { parts.append(entry.newPhotos == 1 ? "New photo" : "\(entry.newPhotos) new photos") }
+        if let mood = entry.mood {
+            let label = moodLabel(mood.mood)
+            parts.append("\(mood.from)'s mood: \(label.isEmpty ? mood.mood : label)")
+            if !mood.note.isEmpty { parts.append(mood.note) }
+            parts.append(mood.at.formatted(.relative(presentation: .named)))
+        } else {
+            parts.append("No mood yet")
+        }
+        return parts.joined(separator: ", ")
+    }
+
     @ViewBuilder var photoBadge: some View {
         if entry.newPhotos > 0 {
             Text(entry.newPhotos == 1 ? "📸 New photo" : "📸 \(entry.newPhotos) new photos")

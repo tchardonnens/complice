@@ -7,6 +7,7 @@ import SwiftUI
 struct PhotosTab: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var showLibrary = false
     @State private var showCamera = false
     @State private var showMediaPicker = false
@@ -166,6 +167,10 @@ struct PhotosTab: View {
                     guard let last, scrolled.nearBottom || lastIsMine else { return }
                     withAnimation(AppModel.motion) { proxy.scrollTo(last, anchor: .bottom) }
                 }
+                // Newer than what was last: not the first load, nor an older one left when the newest vanishes.
+                .onChange(of: entries.last?.at) { old, new in
+                    if let old, let new, new > old { announceArrival() }
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -240,6 +245,17 @@ struct PhotosTab: View {
         return model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
     }
 
+    /// With VoiceOver on, what my partner sends is read out as it arrives, as in Messages, so it's
+    /// heard wherever the cursor is, and before it vanishes.
+    private func announceArrival() {
+        guard voiceOver, !lastIsMine, let last = entries.last else { return }
+        let text = switch last {
+        case .photo(let photo): "\(photo.from) sent a photo"
+        case .message(let message): "\(message.from): \(message.summary)"
+        }
+        AccessibilityNotification.Announcement(text).post()
+    }
+
     private var lastIsMine: Bool {
         guard model.uploads.isEmpty else { return true }
         switch entries.last {
@@ -275,6 +291,7 @@ struct PhotosTab: View {
                 Image("ph.plus").resizable().frame(width: 22, height: 22).frame(width: 44, height: 44).glass(.circle)
             }
             .accessibilityLabel("Send a Photo")
+            .accessibilityShowsLargeContentViewer()
             TextField("Message", text: $draft, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($typing)
@@ -307,6 +324,7 @@ struct PhotosTab: View {
                 Image("ph.arrow-circle-up-fill").resizable().frame(width: 32, height: 32).frame(width: 44, height: 44)
             }
             .accessibilityLabel("Send")
+            .accessibilityShowsLargeContentViewer()
             // While catching up only Send waits: disabling the field would drop the keyboard.
             .disabled(model.catchingUp != nil)
             .opacity(model.catchingUp != nil ? 0.5 : 1)
@@ -318,12 +336,14 @@ struct PhotosTab: View {
                         .foregroundStyle(.secondary)
                 }
                 .accessibilityLabel("Stickers and GIFs")
+                .accessibilityShowsLargeContentViewer()
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     Button { showCamera = true } label: {
                         Image("ph.camera").resizable().frame(width: 24, height: 24).frame(width: 44, height: 44)
                             .foregroundStyle(.secondary)
                     }
                     .accessibilityLabel("Take Photo")
+                    .accessibilityShowsLargeContentViewer()
                 }
             }
             .transition(.scale(scale: 0.1).combined(with: .opacity))
@@ -530,6 +550,7 @@ private struct MessageBubble: View {
     let onReact: (String) -> Void
     /// Answers an ask for a photo: true for the camera, false for the library.
     let onSendPhoto: (Bool) -> Void
+    @Environment(\.openURL) private var openURL
     @State private var menuOpen = false
     /// Read here so the menu shows a newly picked emoji the next time it opens.
     @AppStorage(Reactions.key, store: sharedDefaults) private var savedReactions = ""
@@ -564,7 +585,7 @@ private struct MessageBubble: View {
                     ForEach(Array(reactions.enumerated()), id: \.offset) { Text($0.element) }
                 }
             }
-            .font(.system(size: 14))
+            .font(.footnote)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(.regularMaterial, in: .capsule)
@@ -574,6 +595,27 @@ private struct MessageBubble: View {
             .onTapGesture { if let mine = message.myReaction { onReact(mine) } } // a tap takes mine back
             .accessibilityLabel(reactionsLabel)
         }
+    }
+
+    /// Who, what, which message it answers, when, its reactions, and that it's on its way out.
+    private var accessibilityText: String {
+        var parts = ["\(message.from): \(message.summary)"]
+        if let quote {
+            parts.append(quote.text.map { "replying to \(quote.from ?? ""): \($0)" } ?? "replying to a message that's gone")
+        }
+        parts.append(message.at.formatted(.dateTime.hour().minute()))
+        if !reactions.isEmpty { parts.append(reactionsLabel) }
+        if vanishing != nil { parts.append("disappearing") }
+        return parts.joined(separator: ", ")
+    }
+
+    /// The link a tap on the text would open: the card's, or the first one in the text.
+    private var firstLink: URL? {
+        if let url = message.link.flatMap({ URL(string: $0.url) }) { return url }
+        guard message.shownMedia == nil, !message.asksForPhoto,
+              let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        let text = message.text
+        return detector.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))?.url
     }
 
     private var reactionsLabel: String {
@@ -657,8 +699,19 @@ private struct MessageBubble: View {
                 }
             }
             .animation(AppModel.motion, value: vanishing)
-            .accessibilityLabel("\(message.from): \(message.summary), \(message.at.formatted(.dateTime.hour().minute()))\(reactions.isEmpty ? "" : ", " + reactionsLabel)")
+            .accessibilityLabel(accessibilityText)
             .accessibilityAction(named: "React with a heart") { onReact("❤️") }
+            .accessibilityActions {
+                if let reaction = message.myReaction {
+                    Button("Remove Your Reaction") { onReact(reaction) }
+                }
+                if let quote, quote.text != nil {
+                    Button("Show Quoted Message") { onQuote(quote.id) }
+                }
+                if let url = firstLink {
+                    Button("Open Link") { openURL(url) }
+                }
+            }
     }
 }
 
@@ -785,6 +838,9 @@ private struct MediaBubble: View {
         .padding(.vertical, 5)
         .background(Color(.secondarySystemBackground), in: .capsule)
         .onTapGesture { if quote.text != nil { onQuote(quote.id) } }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(quote.text.map { "Reply to \(quote.from ?? ""): \($0)" } ?? "Reply to a message that's gone")
+        .accessibilityAddTraits(quote.text != nil ? .isButton : [])
     }
 }
 
@@ -915,6 +971,7 @@ private struct BubbleText: View {
         .onTapGesture { if quote.text != nil { onQuote?(quote.id) } }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(quote.text.map { "Reply to \(quote.from ?? ""): \($0)" } ?? "Reply to a message that's gone")
+        .accessibilityAddTraits(quote.text != nil && onQuote != nil ? .isButton : [])
     }
 
     /// Round, except the corners on my side that touch the next or previous message of the group.
@@ -1348,7 +1405,10 @@ private struct PhotoTile: View {
     }
 
     private var accessibilityText: String {
-        "Photo, \(caption), \(photo.at.formatted(.dateTime.hour().minute()))"
+        let who = mine ? "Your photo" : "Photo from \(photo.from)"
+        let kind = isPlay ? "Play Mood" : "view once"
+        let state = mine ? caption : (canOpen ? (photo.openedAt == nil ? "not opened yet" : "can be viewed again") : "opened")
+        return "\(who), \(kind), \(state), \(photo.at.formatted(.dateTime.hour().minute()))"
     }
 
     /// Time, and on my photos the delivery state: one check delivered, two checks opened.
@@ -1565,6 +1625,14 @@ private struct ViewOnce: View {
                     .offset(zoom > 1 ? CGSize(width: shift.width + drag.width, height: shift.height + drag.height) : CGSize(width: 0, height: pullDown))
                     .modifier(Vanish(progress: vanished ? 1 : 0, anchor: .center, motion: !reduceMotion))
                     .accessibilityLabel("Photo from \(from)")
+                    // As an image, VoiceOver can describe what's in it (VoiceOver › Descriptions).
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityZoomAction { action in
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            zoom = min(max(zoom + (action.direction == .zoomIn ? 1 : -1), 1), 5)
+                            if zoom == 1 { shift = .zero }
+                        }
+                    }
                     .transition(.opacity)
             } else {
                 ProgressView()
@@ -1636,6 +1704,8 @@ private struct ViewOnce: View {
         // Leaving the app closes it, as Signal does with view-once media: it isn't left on screen
         // for the app switcher, or for whoever picks the phone up next.
         .onChange(of: scenePhase) { _, phase in if phase == .background { close() } }
+        // VoiceOver's two-finger scrub closes it, as it does any screen.
+        .accessibilityAction(.escape) { close() }
         .statusBarHidden()
         .task(id: image != nil) {
             guard image != nil, !replayable else { return }
@@ -1759,6 +1829,7 @@ private struct MessageMenu<Preview: View>: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: typing)
         }
         .onAppear { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { shown = true } }
+        .accessibilityAction(.escape) { close() }
     }
 
     private var bar: some View {

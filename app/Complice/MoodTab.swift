@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MoodTab: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("myMood", store: sharedDefaults) private var myMood = ""
     @State private var note = ""
     @State private var emoji = ""
@@ -78,7 +79,8 @@ struct MoodTab: View {
                     .disabled(emoji.isEmpty)
                     .listRowSeparator(.hidden)
                     .accessibilityHint(trimmedNote.isEmpty ? "Shares this emoji with your partner" : "Shares this emoji and your note with your partner")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
+                    // At the largest text sizes, fewer and wider tiles, so each mood's name still fits.
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 150 : 76), spacing: 10)], spacing: 10) {
                         ForEach(moodOptions, id: \.emoji) { option in
                             MoodButton(option: option, isCurrent: option.emoji == myMood) {
                                 Task { await send(option.emoji) }
@@ -177,7 +179,7 @@ private struct MoodButton: View {
                     }
                 Text(option.label)
                     .font(.caption)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.primary)
             }
