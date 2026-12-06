@@ -23,7 +23,7 @@ pub(crate) struct NewMedia {
 }
 
 /// The couple's own folder, named by a hash so the couple id never becomes a path.
-fn couple_dir(photos_dir: &str, couple: &str) -> String {
+pub(crate) fn couple_dir(photos_dir: &str, couple: &str) -> String {
     let hash = Sha256::digest(couple.as_bytes()).iter().take(16).fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s

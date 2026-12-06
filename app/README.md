@@ -20,7 +20,8 @@ Versions are semantic (major.minor.patch). For a release, add an entry at the to
 | `Shared/` | Code all three use: the API client, settings, and `Signal/` (end-to-end encryption). |
 | `CompliceTests/` | End-to-end tests and the simulator seeding helper. |
 | `Packages/LibSignalFfi/` | The prebuilt libsignal binary. |
-| `tools/` | TestFlight upload, Phosphor icon import, app icon generator. |
+| `tools/` | TestFlight upload, Phosphor icon import, app icon generator, the App Review demo partner (`demo-partner.sh`), and App Store screenshots and preview (`store-shots.sh`, `store-frames.sh`, `store-preview.sh`). |
+| `store/` | The App Store listing: texts, privacy answers, review notes. |
 
 The app talks to `https://complice.thomascdnns.com` by default; Settings › Server changes it.
 

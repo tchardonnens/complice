@@ -8,7 +8,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.0.85" # semantic; matches the newest entry in Shared/Changelog.swift
+    MARKETING_VERSION: "0.0.86" # semantic; matches the newest entry in Shared/Changelog.swift
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: 3VNDG43TGZ
     CODE_SIGN_STYLE: Automatic
@@ -182,6 +182,29 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_HARDENED_RUNTIME: YES
         ARCHS: arm64 # tools/build-libsignal-mac.sh builds for Apple silicon
+  # The App Store screenshots and preview: tools/store-shots.sh.
+  CompliceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [CompliceUITests]
+    dependencies:
+      - target: Complice
+    settings:
+      base:
+        TEST_TARGET_NAME: Complice
+  # The App Review demo partner (tools/demo-partner.sh): a command-line Mac app on the app's own encryption.
+  CompliceDemoPartner:
+    type: tool
+    platform: macOS
+    sources: [tools/DemoPartner, Shared]
+    dependencies:
+      - package: LibSignalClient
+      - package: LibSignalFfiMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice.demopartner
+        ARCHS: arm64
+        CODE_SIGN_IDENTITY: "-"
   # Both people end to end against a real server: COMPLICE_TEST_SERVER=http://127.0.0.1:PORT
   CompliceTests:
     type: bundle.unit-test
@@ -194,6 +217,10 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
 schemes:
+  CompliceDemoPartner:
+    build:
+      targets:
+        CompliceDemoPartner: all
   CompliceMac:
     build:
       targets:
@@ -203,4 +230,4 @@ schemes:
       targets:
         Complice: all
     test:
-      targets: [CompliceTests]
+      targets: [CompliceTests, CompliceUITests]

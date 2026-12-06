@@ -411,6 +411,7 @@ async fn main() {
         .route("/keys/device", get(device_keys))
         .route("/provision/{id}", get(take_provision).put(put_provision))
         .route("/invite", post(invite))
+        .route("/me", axum::routing::delete(leave))
         // Stickers and GIFs: media.rs.
         .route("/media", post(media::upload))
         .route("/media/{id}", get(media::download).delete(media::delete))
@@ -1185,14 +1186,73 @@ async fn pair_phone(State(app): State<Arc<App>>, headers: HeaderMap, Json(p): Js
 }
 
 /// A one-time code for the partner's new phone (a reinstall loses the old phone's key). Whoever
-/// joins with it replaces the partner; the inviter stays.
-async fn invite(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
-    let code = hex(&random::<16>());
+/// joins with it replaces the partner; the inviter stays. `?code=` chooses the code (16-64
+/// characters) instead of a random one: the App Review demo partner keeps one known code open.
+async fn invite(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Query(InviteQuery { code }): Query<InviteQuery>) -> Result<Json<Value>, Error> {
+    let code = code.unwrap_or_else(|| hex(&random::<16>()));
+    if !(16..=64).contains(&code.len()) {
+        return Err((StatusCode::BAD_REQUEST, "the code must be 16-64 characters"));
+    }
     let mut store = app.store.lock().await;
-    let invite = Invite { couple: member.couple, by: Some(member.name), expires: Some(now() + 24 * 3600), link: None };
-    store.invites.insert(hex(&Sha256::digest(&code)), invite);
+    add_invite(&mut store, &hex(&Sha256::digest(&code)), member.couple, member.name, now())?;
     app.save(&store).await?;
     Ok(Json(json!({ "code": code })))
+}
+
+#[derive(Deserialize)]
+struct InviteQuery {
+    code: Option<String>,
+}
+
+/// A chosen code can't take over a code that already opens another couple.
+fn add_invite(store: &mut Store, hashed: &str, couple: String, by: String, now: u64) -> Result<(), Error> {
+    if store.invites.get(hashed).is_some_and(|i| i.couple != couple) {
+        return Err((StatusCode::CONFLICT, "this code is taken"));
+    }
+    store.invites.insert(hashed.into(), Invite { couple, by: Some(by), expires: Some(now + 24 * 3600), link: None });
+    Ok(())
+}
+
+/// Leave Couple: deletes what the server keeps about this device. For a phone that is its key,
+/// Signal keys, push token, queue and linked devices; once nobody is left, the whole couple goes,
+/// its photos included. A linked device removes only itself.
+async fn leave(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<StatusCode, Error> {
+    let mut store = app.store.lock().await;
+    for id in remove_member(&mut store, &member) {
+        let _ = fs::remove_file(app.photo_path(&id));
+    }
+    if members(&store, &member.couple).is_empty() {
+        let _ = fs::remove_dir_all(media::couple_dir(&app.photos_dir, &member.couple));
+    }
+    app.save(&store).await?;
+    app.changed(&member.couple, &member.name, member.device);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Returns the photo ids whose files should go: all of the couple's once it is empty.
+fn remove_member(store: &mut Store, member: &Member) -> Vec<String> {
+    let (couple, me) = (member.couple.as_str(), member.name.as_str());
+    if member.device != 1 {
+        store.linked.get_mut(couple).and_then(|m| m.get_mut(me)).map(|d| d.remove(&member.device));
+        return vec![];
+    }
+    store.members.get_mut(couple).map(|m| m.remove(me));
+    store.keys.get_mut(couple).map(|m| m.remove(me));
+    store.devices.get_mut(couple).map(|m| m.remove(me));
+    store.inbox.get_mut(couple).map(|m| m.remove(me));
+    store.linked.get_mut(couple).map(|m| m.remove(me));
+    store.invites.retain(|_, i| !(i.couple == couple && i.by.as_deref() == Some(me)));
+    if !members(store, couple).is_empty() {
+        return vec![];
+    }
+    store.members.remove(couple);
+    store.keys.remove(couple);
+    store.devices.remove(couple);
+    store.inbox.remove(couple);
+    store.linked.remove(couple);
+    store.play.remove(couple);
+    store.invites.retain(|_, i| i.couple != couple);
+    store.photos.remove(couple).unwrap_or_default().into_iter().map(|p| p.id).collect()
 }
 
 /// A one-time code, good for 10 minutes, that links a new device (a Mac) to my phone. Only the
@@ -1649,6 +1709,49 @@ mod tests {
 
         s.invites.insert("late".into(), Invite { couple, by: Some("tom".into()), expires: Some(100), link: None });
         assert_eq!(pair(&mut s, "late", "bella", "k-3", false, 101), Err((StatusCode::FORBIDDEN, INVALID_CODE)), "expired");
+    }
+
+    #[test]
+    fn leaving_deletes_my_phone_and_the_last_one_out_deletes_the_couple() {
+        let mut s = Store::default();
+        let couple = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        pair(&mut s, "code", "bella", "k-bella", true, 0).unwrap();
+        for name in ["tom", "bella"] {
+            s.keys.entry(couple.clone()).or_default().insert(name.into(), bundle(1));
+            s.inbox.entry(couple.clone()).or_default().insert(name.into(), vec![]);
+        }
+        s.linked.entry(couple.clone()).or_default().entry("tom".into()).or_default().insert(2, Linked { key: "k-mac".into(), label: "Mac".into(), bundle: None, inbox: vec![], push: None });
+        s.photos.insert(couple.clone(), vec![Photo { id: "p1".into(), from: "tom".into(), ..Default::default() }]);
+        add_invite(&mut s, "tom-invite", couple.clone(), "tom".into(), 0).unwrap();
+        let me = |name: &str, device| Member { couple: couple.clone(), name: name.into(), device };
+
+        assert!(remove_member(&mut s, &me("tom", 2)).is_empty());
+        assert!(s.linked[&couple]["tom"].is_empty(), "a Mac leaving removes only itself");
+        assert_eq!(names(&s, &couple), ["bella", "tom"]);
+
+        assert!(remove_member(&mut s, &me("tom", 1)).is_empty(), "Bella's photos stay while she is there");
+        assert_eq!(find_member(&s, "k-tom"), None);
+        assert_eq!(names(&s, &couple), ["bella"]);
+        assert!(!s.invites.contains_key("tom-invite"), "my invites go with me");
+        assert_eq!(s.photos[&couple].len(), 1);
+
+        assert_eq!(remove_member(&mut s, &me("bella", 1)), ["p1"]);
+        assert_eq!(s, Store::default(), "nothing of the couple is left");
+    }
+
+    #[test]
+    fn a_chosen_invite_code_opens_only_its_own_couple() {
+        let mut s = Store::default();
+        let ours = pair(&mut s, "code", "tom", "k-tom", true, 0).unwrap();
+        let theirs = pair(&mut s, "other", "eve", "k-eve", true, 0).unwrap();
+        assert_eq!(add_invite(&mut s, "other", ours.clone(), "tom".into(), 0).unwrap_err().0, StatusCode::CONFLICT);
+        add_invite(&mut s, "demo", ours.clone(), "tom".into(), 0).unwrap();
+        add_invite(&mut s, "demo", ours.clone(), "tom".into(), 10).unwrap();
+        assert_eq!(pair(&mut s, "demo", "reviewer", "k-r1", false, 20), Ok(ours.clone()));
+        add_invite(&mut s, "demo", ours.clone(), "tom".into(), 30).unwrap();
+        assert_eq!(pair(&mut s, "demo", "reviewer", "k-r2", false, 40), Ok(ours.clone()), "a reinstalled phone takes the old one's place");
+        assert_eq!(find_member(&s, "k-r1"), None);
+        assert_ne!(ours, theirs);
     }
 
     #[test]

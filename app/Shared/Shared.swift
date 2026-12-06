@@ -507,11 +507,15 @@ enum API {
     /// Unlinks one of my linked devices.
     static func unlink(_ device: UInt32) async throws { _ = try await call("linked/\(device)", method: "DELETE") }
 
-    /// A one-time code for my partner's new phone; it replaces their old one.
-    static func invite() async throws -> String {
+    /// A one-time code for my partner's new phone; it replaces their old one. `code` chooses it.
+    static func invite(code: String? = nil) async throws -> String {
         struct Invite: Decodable { let code: String }
-        return try decoder.decode(Invite.self, from: try await call("invite", method: "POST")).code
+        let extra = code.map { [URLQueryItem(name: "code", value: $0)] } ?? []
+        return try decoder.decode(Invite.self, from: try await call("invite", method: "POST", extra: extra)).code
     }
+
+    /// Deletes what the server keeps about this device: Leave Couple.
+    static func leave() async throws { _ = try await call("me", method: "DELETE") }
 
     /// What a refresh needs, in one request: my inbox, the photo thread (both directions, oldest
     /// first), Play Mood, and how many of my one-time prekeys the server has left.
