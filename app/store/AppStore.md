@@ -13,6 +13,7 @@ What goes into App Store Connect for Complice (iOS). The header (`store/frames/h
 | Secondary category | Lifestyle |
 | Privacy Policy URL | https://github.com/tchardonnens/complice/blob/main/PRIVACY.md |
 | Support URL | https://github.com/tchardonnens/complice/blob/main/SUPPORT.md |
+| Terms of Use (linked from the app) | https://github.com/tchardonnens/complice/blob/main/TERMS.md |
 | Marketing URL | https://github.com/tchardonnens/complice |
 | Copyright | 2026 Thomas Chardonnens |
 | Content rights | Uses third-party content: GIFs and stickers from GIPHY, through its API |
@@ -67,9 +68,28 @@ What goes into App Store Connect for Complice (iOS). The header (`store/frames/h
 
 ## Age rating
 
-Answer the questionnaire with: messaging and chat between users: **Yes**; user-generated content: **Yes**
-(private, between the two partners only); unrestricted web access: **No**; everything else (violence,
-sexual content, profanity, gambling, alcohol, medical, contests, advertising): **No / None**.
+Complice is for people **13 and older** (TERMS.md). Answer Apple's questionnaire (updated 2025–2026) like this:
+
+| Question | Answer | Why |
+| --- | --- | --- |
+| In-App Controls › Parental Controls | No | |
+| In-App Controls › Age Assurance | **Yes** | `AgeCheck.swift` uses the Declared Age Range API where the law asks |
+| Capabilities › Unrestricted Web Access | No | Links open in Safari, outside the app |
+| Capabilities › User-Generated Content | No | Apple means content broadly distributed to many users; Complice's only go to one partner |
+| Capabilities › Messaging and Chat | **Yes** | |
+| Capabilities › Social Media | No | No feed, no discovery, nothing reaches more than one person |
+| Capabilities › Advertising | No | |
+| Mature themes, violence, sexual content, profanity, horror, medical, alcohol/tobacco/drugs, gambling, contests, loot boxes | **None** | GIPHY results are capped at PG-13 by the server (`server/src/media.rs`) |
+
+The questionnaire alone gives 4+. Under **Age Rating › Override**, choose **13+**, so the store, Screen Time and the age laws see the same minimum age as the terms.
+
+## Legal
+
+| Field | Value |
+| --- | --- |
+| License Agreement | Apple's standard EULA. TERMS.md adds to it and is linked from the app. |
+| EU Digital Services Act trader status | **Not a trader** (a free app, no business). Change it to trader, which publishes an address, phone and email, if Complice ever earns money. |
+| In the app | Settings › About: Privacy Policy, Terms of Use, Help & Support, Report a Problem, Licenses. Setup says "you confirm you're 13 or older". |
 
 ## App Privacy
 
@@ -104,6 +124,8 @@ Sign-in required: **No** (there is no account). The notes below give the reviewe
 >
 > If you reinstall the app, join again with the same code: your new install replaces the old one. If you keep the same name after a reinstall, send Alex a message first.
 >
-> Deleting data: Settings › Leave Couple deletes this phone's data from our server.
+> Deleting data and blocking: Settings › Leave Couple deletes this phone's data from our server and blocks the partner, who can't reach this phone again without a new invite. Abuse can be reported from Settings › About › Report a Problem. Complice has no public content, feed or discovery: only two people who exchanged a code can talk.
+>
+> Age: Complice is for people 13 and older. Where iOS says age assurance applies, the app asks for the age range with the Declared Age Range API and stays closed to anyone under 13.
 >
 > Encryption: messages use the Signal Protocol (libsignal). Notifications are optional. Bluetooth and local network are used only to send messages to the partner's phone nearby when there is no internet; trying it needs two iPhones near each other with no internet.
