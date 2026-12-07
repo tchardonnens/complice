@@ -7,6 +7,10 @@ struct MacSettingsView: View {
             GeneralSettings().tabItem { Label("General", image: "ph.gear-six") }
             PrivacySettings().tabItem { Label("Privacy", image: "ph.shield-check-fill") }
             WhatsNew().tabItem { Label("What's New", image: "ph.info") }
+            NavigationStack {
+                Form { LegalLinks() }.formStyle(.grouped)
+            }
+            .tabItem { Label("About", image: "ph.key") }
         }
         .frame(width: 520, height: 420)
     }

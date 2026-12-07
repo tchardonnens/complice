@@ -23,13 +23,19 @@ struct RootView: View {
     @AppStorage("name", store: sharedDefaults) private var name = ""
     @AppStorage("code", store: sharedDefaults) private var code = ""
     @AppStorage("setupPending", store: sharedDefaults) private var setupPending = false
+    @AppStorage(AgeCheck.tooYoungKey, store: sharedDefaults) private var tooYoung = false
 
     var body: some View {
-        if name.isEmpty || code.count < 16 || setupPending {
-            OnboardingView()
-        } else {
-            MainView()
+        Group {
+            if tooYoung {
+                TooYoungView()
+            } else if name.isEmpty || code.count < 16 || setupPending {
+                OnboardingView()
+            } else {
+                MainView()
+            }
         }
+        .task { await AgeCheck.run() }
     }
 }
 

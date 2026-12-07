@@ -8,5 +8,7 @@
 	<array>
 		<string>group.com.tchardonnens.complice</string>
 	</array>
+	<key>com.apple.developer.declared-age-range</key>
+	<true/>
 </dict>
 </plist>

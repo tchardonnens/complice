@@ -16,6 +16,16 @@
 
 **How do I delete my data?** Settings › Leave Couple. See the [privacy policy](PRIVACY.md).
 
+**Complice says it's for 13 and older.** The age on the iPhone's Apple Account is under 13. Complice is only for people 13 and older (see the [terms](TERMS.md)). If the age is wrong, a parent or guardian can correct it in the iPhone's Settings.
+
+## Report a problem or abuse
+
+Complice only connects two people who chose each other, and nobody else can message you.
+
+- **To stop someone reaching you**, open Settings › **Leave Couple**. It ends the conversation at once and blocks your partner: they can't reach your phone again unless you join them with a new invite.
+- **To report abuse or illegal content**, such as threats, or an intimate image shared without consent or of someone under 18, write to the contact below. Messages are end-to-end encrypted, so we can't see them; tell us what happened, and add a screenshot if you can. We aim to answer within a day, and we stop serving a couple that breaks the [terms](TERMS.md).
+- **If someone is in danger**, call your local emergency number first. In France, 3018 helps young people facing online harassment.
+
 ## Contact
 
-Open an issue at https://github.com/tchardonnens/complice/issues and we'll answer there.
+Open an issue at https://github.com/tchardonnens/complice/issues and we'll answer there. Don't put anything private in an issue: they're public.

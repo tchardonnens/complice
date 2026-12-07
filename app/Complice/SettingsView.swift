@@ -47,6 +47,11 @@ struct OnboardingView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Spacer()
+            // Literal links: Markdown links in a Text only work in a string literal.
+            Text("By continuing, you confirm you're 13 or older and agree to the [Terms of Use](https://github.com/tchardonnens/complice/blob/main/TERMS.md) and [Privacy Policy](https://github.com/tchardonnens/complice/blob/main/PRIVACY.md).")
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 32)
         .safeAreaInset(edge: .bottom) {
@@ -481,6 +486,7 @@ struct SettingsView: View {
                 Section("About") {
                     NavigationLink("What's New") { WhatsNewView() }
                     LabeledContent("Version", value: appVersion)
+                    LegalLinks()
                 }
 
                 Section("Server") {
@@ -493,7 +499,7 @@ struct SettingsView: View {
                 Section {
                     Button("Leave Couple", role: .destructive) { confirmLeave = true }
                 } footer: {
-                    Text("Takes you back to setup so you can start or join another couple.")
+                    Text("Takes you back to setup so you can start or join another couple. It also blocks: your partner can't reach this phone again unless you join them with a new invite.")
                 }
             }
             .navigationTitle("Settings")
