@@ -94,7 +94,19 @@ struct ChatTitle: View {
     var body: some View {
         VStack(spacing: 0) {
             if let partner = model.partnerKnown { Text(partner).font(.headline) }
-            if model.playOn {
+            // While they write: under their name, so the conversation itself stays still. It takes
+            // Play Mood's line for that moment, so the title never grows past two lines.
+            if model.partnerTyping {
+                HStack(spacing: 4) {
+                    TypingDots()
+                    Text("typing")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .transition(.opacity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("is typing")
+            } else if model.playOn {
                 // Not a Label: the toolbar would show only its icon.
                 HStack(spacing: 3) {
                     Image("ph.infinity-bold").resizable().frame(width: 12, height: 12)
@@ -106,7 +118,30 @@ struct ChatTitle: View {
             }
         }
         .animation(AppModel.motion, value: model.playOn)
+        .animation(AppModel.motion, value: model.partnerTyping)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Three small dots that swell and brighten one after the other, Signal's rhythm (a 1.5 s cycle,
+/// 0.15 s apart). Still dots with Reduce Motion.
+private struct TypingDots: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5)
+            HStack(spacing: 2) {
+                ForEach(0..<3, id: \.self) { dot in
+                    let swell = reduceMotion ? 0.5 : max(0, 1 - abs(phase - (0.3 + 0.15 * Double(dot))) / 0.3)
+                    Circle()
+                        .fill(Color.secondary)
+                        .frame(width: 4, height: 4)
+                        .scaleEffect(0.75 + 0.25 * swell)
+                        .opacity(0.4 + 0.6 * swell)
+                }
+            }
+        }
     }
 }
 

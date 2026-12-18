@@ -140,11 +140,6 @@ struct PhotosTab: View {
                                 .id(upload.id)
                                 .transition(tileTransition(mine: true, vanishes: false))
                         }
-                        if model.partnerTyping {
-                            TypingBubble()
-                                .id("typing")
-                                .transition(tileTransition(mine: false, vanishes: false))
-                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -241,7 +236,6 @@ struct PhotosTab: View {
     }
 
     private var lastID: AnyHashable? {
-        if model.partnerTyping { return AnyHashable("typing") }
         return model.uploads.last.map { AnyHashable($0.id) } ?? entries.last.map { AnyHashable($0.id) }
     }
 
@@ -1166,46 +1160,6 @@ private struct MessageInfo: View {
                 Text("Not yet")
             }
         }
-    }
-}
-
-/// Their side, while they write: three dots that swell and brighten one after the other, Signal's
-/// rhythm (a 1.5 s cycle, 0.15 s apart). Still dots with Reduce Motion.
-private struct TypingBubble: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.playMood) private var playMood
-    @Environment(\.overPhoto) private var overPhoto
-
-    var body: some View {
-        HStack {
-            TimelineView(.animation(paused: reduceMotion)) { context in
-                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5)
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { dot in
-                        let swell = reduceMotion ? 0.5 : max(0, 1 - abs(phase - (0.3 + 0.15 * Double(dot))) / 0.3)
-                        Circle()
-                            .fill(Color.secondary)
-                            .frame(width: 8, height: 8)
-                            .scaleEffect(0.75 + 0.25 * swell)
-                            .opacity(0.4 + 0.6 * swell)
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background {
-                if overPhoto {
-                    Capsule().fill(.regularMaterial)
-                } else {
-                    Capsule().fill(playMood ? Color.play.opacity(0.14) : Color(.secondarySystemBackground))
-                }
-            }
-            Spacer(minLength: 60)
-        }
-        .padding(.top, 10)
-        .accessibilityElement()
-        .accessibilityLabel("\(model.partnerName) is typing")
     }
 }
 
