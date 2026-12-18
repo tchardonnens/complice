@@ -80,7 +80,7 @@ Tracking: **No**. Data collected, each **linked to the user**, used for **App Fu
 | Contact Info › Name | The display name each partner picks, which the server stores. |
 | Identifiers › User ID | Each phone's public key, which identifies it to the server. |
 
-Not collected: messages, photos, moods and reactions are end-to-end encrypted, and the server can't read
+Not collected: messages, photos, moods, reactions and shared locations are end-to-end encrypted, and the server can't read
 them, which Apple does not count as collection. GIF searches pass through the server to GIPHY and are not kept.
 
 ## Export compliance
@@ -107,3 +107,5 @@ Sign-in required: **No** (there is no account). The notes below give the reviewe
 > Deleting data: Settings › Leave Couple deletes this phone's data from our server.
 >
 > Encryption: messages use the Signal Protocol (libsignal). Notifications are optional. Bluetooth and local network are used only to send messages to the partner's phone nearby when there is no internet; trying it needs two iPhones near each other with no internet.
+>
+> Location: only when you share it, from ＋ › Location. The background location mode is for Share Live Location, which keeps sending your position to your partner (end-to-end encrypted) for the 1 to 12 hours you choose, or until you tap Stop Sharing; iOS shows the location indicator meanwhile.

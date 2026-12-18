@@ -553,8 +553,8 @@ final class AppModel {
 
     /// Puts my message on screen at once, with whatever animation the caller wraps it in.
     /// `deliver` then sends it.
-    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil, media: Media? = nil, ask: String? = nil) -> ChatMessage {
-        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo, media: media, ask: ask)
+    func post(_ text: String, id: String = UUID().uuidString, replyTo: String? = nil, media: Media? = nil, ask: String? = nil, location: Location? = nil) -> ChatMessage {
+        let pending = ChatMessage(id: id, from: me, text: text, at: .now, play: playOn, replyTo: replyTo, media: media, ask: ask, location: location)
         sendingIDs.insert(pending.id)
         messages.append(pending)
         return pending
@@ -567,13 +567,30 @@ final class AppModel {
         _ = await deliver(pending)
     }
 
+    // MARK: Locations
+
+    /// Shares a place, or the start of a live location, shown at once like any message. An older
+    /// build shows its text: where, in words, with an Apple Maps link. Returns the message's id once
+    /// it's sent (or waiting for a connection), nil if it didn't go.
+    func shareLocation(_ location: Location, replyTo: String? = nil) async -> String? {
+        let until = location.liveUntil?.formatted(date: .omitted, time: .shortened)
+        let pending = withAnimation(Self.motion) { post(location.fallback(until: until), replyTo: replyTo, location: location) }
+        return await deliver(pending) ? pending.id : nil
+    }
+
+    /// My live location moved or stopped: my bubble shows it at once.
+    func showLocation(_ id: String, _ location: Location) {
+        guard let i = messages.firstIndex(where: { $0.id == id }), let now = messages[i].location, now.isLive else { return }
+        withAnimation(Self.motion) { messages[i].location = now.updated(by: location) }
+    }
+
     /// Sends a message `post` showed; takes it back if sending fails (the caller puts the text
     /// back in the field, so the banner needs no Retry).
     func deliver(_ pending: ChatMessage) async -> Bool {
         defer { sendingIDs.remove(pending.id) }
         var pending = pending
         // A link's card is made here, on my phone, and travels with the message.
-        if pending.media == nil, pending.link == nil, let url = LinkPreviews.firstURL(in: pending.text),
+        if pending.media == nil, pending.link == nil, pending.location == nil, let url = LinkPreviews.firstURL(in: pending.text),
            let preview = await LinkPreviews.make(for: url) {
             pending.link = preview
             // Long text and a picture could still pass the server's 64 KB: then the card goes without it.
@@ -851,7 +868,7 @@ final class AppModel {
     /// Most seconds there's neither, and it touches nothing.
     func tickMessages() {
         let now = Date.now
-        let due = messages.contains { hasVanished(seenAt: $0.seenAt, play: $0.play, playOn: playOn, now: now) }
+        let due = messages.contains { $0.vanished(playOn: playOn, now: now) }
         guard !newlySeen.isEmpty || due || security?.catchingUp ?? 0 > 0 else { return }
         let seen = newlySeen
         newlySeen = []

@@ -1,12 +1,12 @@
 # Complice privacy policy
 
-Last updated: 6 December 2026
+Last updated: 18 December 2026
 
 Complice is a messaging app for two people. It is built so that nobody but the two of you can read what you share, including the people who run Complice.
 
 ## What we can't see
 
-Your messages, moods, photos, stickers, reactions and link previews are encrypted on your phone with the Signal Protocol before they leave it. Only your partner's devices hold the keys to decrypt them. The Complice server stores and relays only this encrypted data.
+Your messages, moods, photos, stickers, reactions, link previews and the locations you share are encrypted on your phone with the Signal Protocol before they leave it. Only your partner's devices hold the keys to decrypt them. The Complice server stores and relays only this encrypted data.
 
 ## What the server keeps
 
@@ -25,6 +25,8 @@ There is no email address, phone number, password or contact list. There are no 
 - **Cloudflare** sits in front of the server and handles the connection, so it sees your IP address.
 - **Apple** delivers push notifications.
 - **GIPHY**: when you search for a GIF or sticker, the server sends your search words to GIPHY and fetches the results for you. GIPHY never sees your phone.
+- **Apple Maps** draws the maps in the app and finds the places nearby or that you search for, when you share a location. Your phone asks Apple for these directly; the Complice server isn't involved.
+- **Location**: Complice uses your location only when you share it, and while a live location you started is running (iOS shows the location indicator meanwhile). It goes to your partner end to end encrypted, and to no one else.
 - **Link previews** are made on the sender's phone, which loads the linked page. Your partner's phone never contacts the site.
 
 ## Deleting your data
