@@ -144,6 +144,10 @@ struct Envelope {
     /// The sender's device (1 = their phone). Absent from envelopes queued before devices existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<u32>,
+    /// What only its newest copy matters for, such as a live location's position: a newer envelope
+    /// with the same key takes the waiting one's place (see `NewEnvelope::replaces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +166,10 @@ struct NewEnvelope {
     /// Which of their devices; left out means their phone (device 1).
     #[serde(default)]
     device: Option<u32>,
+    /// Only the newest envelope with this key matters (a live location's position): one from the same
+    /// sender still waiting with it is dropped. Left out (older apps), every envelope is kept.
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 /// A device linked to a person's phone (device 1, which lives in the older maps of `Store`).
@@ -689,12 +697,16 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
         return Err((StatusCode::BAD_REQUEST, "a device doesn't send to itself"));
     }
     let queue = inbox_mut(&mut store, code, &to, device).ok_or((StatusCode::NOT_FOUND, "no such device: it was unlinked"))?;
+    let replaces = e.replaces.filter(|key| valid_id(key));
+    if let Some(key) = &replaces {
+        drop_replaced(queue, &from, key);
+    }
     if queue.len() >= MAX_QUEUE {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "your partner's inbox is full"));
     }
     // An id that isn't valid only means the envelope can't be taken back: it's still delivered.
     let id = e.id.filter(|id| valid_id(id)).unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device) });
+    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device), replaces });
     app.save(&store).await?;
     app.changed(code, &member.name, member.device);
     // Only the device it's for: an app that sends to every device would otherwise push each one N times.
@@ -754,6 +766,11 @@ fn take_back(queue: &mut Vec<Envelope>, id: &str, me: &str) -> bool {
 }
 
 /// A client-chosen id becomes a file name or a URL path segment: only letters, digits and dashes.
+/// A newer envelope with `key` is on its way: the one from `from` still waiting with it goes.
+fn drop_replaced(queue: &mut Vec<Envelope>, from: &str, key: &str) {
+    queue.retain(|waiting| waiting.from != from || waiting.replaces.as_deref() != Some(key));
+}
+
 fn valid_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
@@ -1631,7 +1648,7 @@ mod tests {
 
     #[test]
     fn only_my_waiting_envelope_is_taken_back() {
-        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None };
+        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None, replaces: None };
         let mut queue = vec![e("m1", "Tom"), e("m1", "Tom"), e("m2", "Tom"), e("m1", "Bella")];
         assert!(take_back(&mut queue, "m1", "Tom"));
         assert_eq!(queue.iter().map(|e| (e.id.as_str(), e.from.as_str())).collect::<Vec<_>>(), [("m2", "Tom"), ("m1", "Bella")]);
@@ -1897,7 +1914,7 @@ mod tests {
         pair(&mut s, "code", "bella", "k-bella", false, 0).unwrap();
         s.invites.insert("l".into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
         join_link(&mut s, "l", "k-mac", "".into(), 0).unwrap();
-        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1) };
+        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: None };
         inbox_mut(&mut s, &couple, "tom", 1).unwrap().push(e("to-phone"));
         inbox_mut(&mut s, &couple, "tom", 2).unwrap().push(e("to-mac"));
         assert!(inbox_mut(&mut s, &couple, "tom", 3).is_none(), "no such device");
@@ -1925,6 +1942,16 @@ mod tests {
         assert!(forwards("tom", 1, Event::Changed, "bella", 1));
         assert!(!forwards("tom", 1, Event::Typing(true), "tom", 2), "I don't see my own typing");
         assert!(forwards("tom", 2, Event::Typing(true), "bella", 1));
+    }
+
+    #[test]
+    fn a_newer_live_location_takes_the_waiting_ones_place() {
+        let e = |id: &str, from: &str, replaces: Option<&str>| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: replaces.map(Into::into) };
+        let mut queue = vec![e("m1", "tom", None), e("l1", "tom", Some("location-a")), e("l2", "tom", Some("location-b")), e("x", "bella", Some("location-a"))];
+        drop_replaced(&mut queue, "tom", "location-a");
+        assert_eq!(queue.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["m1", "l2", "x"], "only Tom's waiting copy of that location goes");
+        let json = serde_json::to_string(&e("m", "tom", None)).unwrap();
+        assert!(!json.contains("replaces"), "an envelope without a key looks as it did");
     }
 
     #[test]

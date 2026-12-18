@@ -103,13 +103,26 @@ struct Conversation: Codable, Equatable {
         messages = all
     }
 
+    /// A live location's newer position, or its stop. Only a live location moves; a message that's
+    /// gone takes none.
+    mutating func move(_ id: String, to location: Location) {
+        if var all = messages, let i = all.firstIndex(where: { $0.id == id }), let now = all[i].location, now.isLive {
+            all[i].location = now.updated(by: location)
+            messages = all
+        } else if var waiting = outbox, let i = waiting.firstIndex(where: { $0.id == id }), let now = waiting[i].location, now.isLive {
+            // Mine, still waiting to go: it leaves with the newest position.
+            waiting[i].location = now.updated(by: location)
+            outbox = waiting
+        }
+    }
+
     /// Stamps newly shown messages (queueing their seen receipts), then deletes the ones that have vanished.
     mutating func updateMessages(seen: Set<String>, playOn: Bool, now: Date) {
         guard var all = messages else { return }
         let stamped = all.indices.filter { all[$0].seenAt == nil && seen.contains(all[$0].id) }
         for i in stamped { all[i].seenAt = now }
         if !stamped.isEmpty { queue(.seen, stamped.map { all[$0].id }) }
-        all.removeAll { hasVanished(seenAt: $0.seenAt, play: $0.play, playOn: playOn, now: now) }
+        all.removeAll { $0.vanished(playOn: playOn, now: now) }
         messages = all
     }
 

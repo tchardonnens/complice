@@ -11,6 +11,7 @@ struct PhotosTab: View {
     @State private var showLibrary = false
     @State private var showCamera = false
     @State private var showMediaPicker = false
+    @State private var showLocation = false
     @State private var picked: PhotosPickerItem?
     @State private var viewing: Viewing?
     /// Why the photo couldn't be shown; told once the viewer has closed, since an alert can't
@@ -191,6 +192,10 @@ struct PhotosTab: View {
             .sheet(isPresented: $showMediaPicker) {
                 MediaPicker(replyTo: replyingTo?.id) { withAnimation(AppModel.motion) { replyingTo = nil } }
             }
+            .sheet(isPresented: $showLocation) {
+                LocationPicker(replyTo: replyingTo?.id) { withAnimation(AppModel.motion) { replyingTo = nil } }
+                    .environment(model)
+            }
             .task {
                 while !Task.isCancelled {
                     advanceClock()
@@ -278,6 +283,8 @@ struct PhotosTab: View {
                     Button { showCamera = true } label: { Label("Camera", image: "ph.camera") }
                 }
                 Button { showLibrary = true } label: { Label("Photo Library", image: "ph.image") }
+                Button { typing = false; showLocation = true } label: { Label("Location", image: "ph.map-pin") }
+                    .disabled(model.catchingUp != nil)
                 Divider()
                 Button { askForPhoto() } label: { Label("Ask for a Photo", image: "ph.hand") }
                     .disabled(model.catchingUp != nil)
@@ -606,6 +613,7 @@ private struct MessageBubble: View {
     /// The link a tap on the text would open: the card's, or the first one in the text.
     private var firstLink: URL? {
         if let url = message.link.flatMap({ URL(string: $0.url) }) { return url }
+        if let location = message.location { return location.mapsURL }
         guard message.shownMedia == nil, !message.asksForPhoto,
               let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
         let text = message.text
@@ -623,6 +631,15 @@ private struct MessageBubble: View {
             if !item.isGIF, model.media[item.id] != nil {
                 actions.append(MenuAction(title: "Save to My Stickers", image: "ph.sticker") { model.saveSticker(message) })
             }
+        } else if let location = message.location {
+            actions.append(MenuAction(title: "Open in Maps", image: "ph.map-pin") { openURL(location.mapsURL) })
+            if mine, LocationSharing.shared.isSharing(message.id) {
+                actions.append(MenuAction(title: "Stop Sharing", image: "ph.x", destructive: true) {
+                    Task {
+                        do { try await LocationSharing.shared.stop() } catch { model.fail("Your live location may still show on \(model.partnerName)'s phone until its time is up", error) }
+                    }
+                })
+            }
         } else {
             actions.append(MenuAction(title: "Copy", image: "ph.copy") { UIPasteboard.general.string = message.text })
         }
@@ -639,6 +656,8 @@ private struct MessageBubble: View {
     @ViewBuilder private var content: some View {
         if let item = message.shownMedia {
             MediaBubble(item: item, mine: mine, quote: quote, onQuote: onQuote)
+        } else if let location = message.location {
+            LocationBubble(message: message, location: location, mine: mine, first: first, last: last)
         } else if message.asksForPhoto {
             PhotoAskBubble(from: message.from, mine: mine, first: first, last: last, onSend: onSendPhoto)
         } else if let link = message.link {
@@ -663,8 +682,8 @@ private struct MessageBubble: View {
 
     /// Seen, it's on its way out: a ring beside it runs down to when it vanishes.
     private var vanishing: Date? {
-        guard let seenAt = message.seenAt, !(message.play && model.playOn) else { return nil }
-        return seenAt
+        guard let clock = message.vanishClock, !(message.play && model.playOn) else { return nil }
+        return clock
     }
 
     private var bubble: some View {
@@ -716,7 +735,7 @@ private struct VanishTimer: View {
     var body: some View {
         // Once a second is enough for a 30 s countdown, and costs far less than every frame.
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let left = max(0, 1 - context.date.timeIntervalSince(seenAt) / vanishAfter)
+            let left = min(1, max(0, 1 - context.date.timeIntervalSince(seenAt) / vanishAfter))
             ZStack {
                 Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1.5)
                 Circle()
@@ -726,6 +745,8 @@ private struct VanishTimer: View {
                     .animation(.linear(duration: 1), value: left)
             }
             .frame(width: 12, height: 12)
+            // A live location starts its 30 seconds only when it ends.
+            .opacity(context.date < seenAt ? 0 : 1)
         }
         .accessibilityHidden(true)
     }
@@ -1141,7 +1162,9 @@ private struct MessageInfo: View {
             Section {
                 if message.play && model.playOn {
                     Label("Kept while Play Mood is on", image: "ph.infinity")
-                } else if let seenAt = message.seenAt {
+                } else if let ends = message.location?.liveEnds, ends > .now {
+                    Label("Kept while it's live, then disappears 30 seconds after it's seen", image: "ph.broadcast")
+                } else if let seenAt = message.vanishClock {
                     Label { Text("Disappears in \(Text(timerInterval: Date.now...max(Date.now, seenAt.addingTimeInterval(vanishAfter)), countsDown: true))") }
                         icon: { Image("ph.hourglass") }
                         .monospacedDigit()
