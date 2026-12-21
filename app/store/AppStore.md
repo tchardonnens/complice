@@ -85,9 +85,15 @@ them, which Apple does not count as collection. GIF searches pass through the se
 
 ## Export compliance
 
-`ITSAppUsesNonExemptEncryption` is true. The French declaration is filed with ANSSI; once App Store
-Connect approves the documentation, add its key to both apps in `project.yml` as
-`ITSEncryptionExportComplianceCode`.
+The app uses non-exempt encryption (Signal protocol), and the French declaration is filed with ANSSI. Apple is still
+reviewing the documentation in App Store Connect, so there is no key value yet, and an upload that sets
+`ITSAppUsesNonExemptEncryption` to true without one is refused.
+
+Until then the iPhone app leaves the key out, and App Store Connect asks about encryption for each build. Answer
+truthfully: yes, it uses non-exempt encryption, and attach the approved documentation. Never set the key to false.
+
+Once Apple approves, add both keys to both apps in `project.yml`: `ITSAppUsesNonExemptEncryption: true` and
+`ITSEncryptionExportComplianceCode` with the key value.
 
 ## App Review
 
