@@ -66,7 +66,8 @@ targets:
         NSBonjourServices: [_complice-near._tcp, _complice-near._udp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true # portrait-only; opts out of iPad multitasking, which App Store validation requires
-        ITSAppUsesNonExemptEncryption: true # the app encrypts end to end (Signal protocol, X-Wing linking): standard algorithms
+        # No ITSAppUsesNonExemptEncryption while Apple reviews the encryption documentation: with it set to true, an upload
+        # without ITSEncryptionExportComplianceCode is refused. App Store Connect asks for each build instead (store/AppStore.md).
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tchardonnens.complice
