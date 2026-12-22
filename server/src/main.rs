@@ -476,11 +476,18 @@ fn render_metrics(store: &Store, m: &Metrics, data_bytes: u64, photo_bytes: u64,
     let opened = photos.count() as u64 - unopened;
     let play_on = store.play.values().filter(|p| matches!(p, Play::On { .. })).count() as u64;
     let play_requested = store.play.values().filter(|p| matches!(p, Play::Requested { .. })).count() as u64;
-    gauge("complice_couples", "Couples with at least one paired phone, and with both.", &[("{state=\"any\"}", couples), ("{state=\"complete\"}", complete)]);
+    // Onboarding funnel: each state is a subset of the one before.
+    let both = |code: &str, m: &HashMap<String, String>, of: &dyn Fn(&str, &str) -> bool| m.len() == 2 && m.keys().all(|n| of(code, n));
+    let has_keys = |c: &str, n: &str| store.keys.get(c).is_some_and(|k| k.contains_key(n));
+    let has_push = |c: &str, n: &str| has_keys(c, n) && store.devices.get(c).is_some_and(|d| d.contains_key(n));
+    let secured = store.members.iter().filter(|(c, m)| both(c, m, &has_keys)).count() as u64;
+    let push = store.members.iter().filter(|(c, m)| both(c, m, &has_push)).count() as u64;
+    gauge("complice_couples", "Couples by onboarding step: one phone paired, both, both with Signal keys, both also with push.", &[("{state=\"any\"}", couples), ("{state=\"complete\"}", complete), ("{state=\"secured\"}", secured), ("{state=\"push\"}", push)]);
     gauge("complice_phones_paired", "Phones paired to a couple.", &[("", phones)]);
     gauge("complice_invites_open", "Couple codes and invites not used yet.", &[("", store.invites.len() as u64)]);
     gauge("complice_devices_registered", "Phones that allowed push notifications.", &[("", store.devices.values().map(|d| d.len() as u64).sum())]);
     gauge("complice_photos", "Photo records on the server.", &[("{state=\"unopened\"}", unopened), ("{state=\"opened\"}", opened)]);
+    gauge("complice_inbox_fullest", "Longest queue for one device; sends to it fail at MAX_QUEUE.", &[("", store.inbox.values().flat_map(|i| i.values()).map(|v| v.len() as u64).max().unwrap_or(0))]);
     gauge("complice_inbox_waiting", "Encrypted envelopes (messages, moods, photo keys) not yet fetched.", &[("", store.inbox.values().flat_map(|i| i.values()).map(|v| v.len() as u64).sum())]);
     gauge("complice_play_mood", "Couples in Play Mood, or invited to it.", &[("{state=\"on\"}", play_on), ("{state=\"requested\"}", play_requested)]);
     gauge("complice_storage_bytes", "Bytes on the data volume.", &[("{kind=\"store\"}", data_bytes), ("{kind=\"photos\"}", photo_bytes)]);
@@ -1660,6 +1667,10 @@ mod tests {
     fn metrics_count_without_naming_anyone() {
         let mut store = Store::default();
         store.members.insert("c".into(), HashMap::from([("Tom".into(), "k1".into()), ("Bella".into(), "k2".into())]));
+        store.members.insert("d".into(), HashMap::from([("Ana".into(), "k3".into()), ("Leo".into(), "k4".into())]));
+        store.keys.insert("c".into(), HashMap::from([("Tom".into(), bundle(1)), ("Bella".into(), bundle(1))]));
+        store.keys.insert("d".into(), HashMap::from([("Ana".into(), bundle(1))]));
+        store.devices.insert("c".into(), HashMap::from([("Tom".into(), Device { token: "t".into(), sandbox: false })]));
         store.photos.insert("c".into(), vec![Photo { id: "p".into(), from: "Tom".into(), ..Default::default() }]);
         store.play.insert("c".into(), Play::On { since: 1 });
         let m = Metrics::default();
@@ -1670,8 +1681,10 @@ mod tests {
         }
         let text = render_metrics(&store, &m, 10, 20, true, false);
         for line in [
-            "complice_couples{state=\"complete\"} 1",
-            "complice_phones_paired 2",
+            "complice_couples{state=\"complete\"} 2",
+            "complice_couples{state=\"secured\"} 1",
+            "complice_couples{state=\"push\"} 0",
+            "complice_phones_paired 4",
             "complice_photos{state=\"unopened\"} 1",
             "complice_play_mood{state=\"on\"} 1",
             "complice_storage_bytes{kind=\"photos\"} 20",

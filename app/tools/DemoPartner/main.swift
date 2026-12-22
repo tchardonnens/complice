@@ -69,8 +69,9 @@ var lastInvite = Date.distantPast
 
 @MainActor func tick() async throws {
     try await SecureChannel.publishKeys()
-    // The server drops the invite once a phone joins with it, and after a day: renew it often.
-    if Date.now.timeIntervalSince(lastInvite) > 10 {
+    // The server drops the invite after a day, and once a phone joins with it (lastInvite is reset
+    // below then). Each renewal rewrites the server's store, so not every tick.
+    if Date.now.timeIntervalSince(lastInvite) > 3600 {
         _ = try await API.invite(code: reviewCode)
         lastInvite = .now
     }
@@ -85,6 +86,7 @@ var lastInvite = Date.distantPast
         try SecureChannel.acceptNewIdentity()
         nextReply = 0
         notes.set(false, forKey: "greeted")
+        lastInvite = .distantPast
         log("a new review phone joined")
     }
     // A phone under a new name is a new review phone; one under the same name shows up as an identity change.
@@ -98,6 +100,7 @@ var lastInvite = Date.distantPast
             store.state.pendingIdentity = nil
         }
         nextReply = 0
+        lastInvite = .distantPast
         log("\(partner) joined")
         notes.set(partner, forKey: "partner")
         notes.set(false, forKey: "greeted")
