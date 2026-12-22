@@ -98,7 +98,7 @@ pub(crate) async fn search(State(app): State<Arc<App>>, Extension(_member): Exte
     let kind = if s.kind == "stickers" { "stickers" } else { "gifs" };
     let q = s.q.trim();
     let endpoint = if q.is_empty() { "trending" } else { "search" };
-    let mut query: Vec<(&str, String)> = vec![("api_key", key), ("limit", "30".into()), ("offset", s.offset.min(4999).to_string()), ("rating", "r".into())];
+    let mut query: Vec<(&str, String)> = vec![("api_key", key), ("limit", "30".into()), ("offset", s.offset.min(4999).to_string()), ("rating", "pg-13".into())]; // Complice is rated 13+: TERMS.md
     if !q.is_empty() {
         query.push(("q", q.chars().take(50).collect()));
     }
