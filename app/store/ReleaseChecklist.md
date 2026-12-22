@@ -1,6 +1,6 @@
 # Release checklist
 
-Everything to check before Complice goes on the App Store, and where it stands. Checked on 7 December 2026, at version 0.0.89. `AppStore.md` has the exact texts and answers to paste into App Store Connect.
+Everything to check before Complice goes on the App Store, and where it stands. Checked on 22 December 2026, at version 0.0.92. `AppStore.md` has the exact texts and answers to paste into App Store Connect.
 
 **[x]** done and checked in the repository. **[ ]** still to do, by Thomas in App Store Connect or on the Mac unless it says otherwise.
 

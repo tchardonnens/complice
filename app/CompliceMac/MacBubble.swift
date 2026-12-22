@@ -51,6 +51,8 @@ struct MacBubble: View {
     @ViewBuilder private var content: some View {
         if let item = message.shownMedia {
             MacMediaView(item: item)
+        } else if let location = message.location {
+            MacLocationView(message: message, location: location, mine: mine)
         } else if let count = jumboEmojiCount(message.text) {
             Text(message.text)
                 .font(.system(size: 14 * jumboEmojiScale(count)))
@@ -149,7 +151,9 @@ struct MacBubble: View {
                 Button(message.myReaction == emoji ? "\(emoji) (remove)" : emoji) { react(emoji) }
             }
         }
-        if message.shownMedia == nil {
+        if let location = message.location {
+            Button("Open in Maps") { NSWorkspace.shared.open(location.mapsURL) }
+        } else if message.shownMedia == nil {
             copyButton
         }
         if model.mightBeLost(message) {
@@ -352,5 +356,40 @@ struct MacMediaView: View {
         let w = max(item.width ?? 240, 1), h = max(item.height ?? 240, 1)
         let scale = min(240 / max(w, h), 1.5)
         return CGSize(width: w * scale, height: h * scale)
+    }
+}
+
+/// A location: a small map with the pin, and what it is under it. A live one follows the sender as
+/// their phone sends where they are. A click opens it in Maps.
+struct MacLocationView: View {
+    let message: ChatMessage
+    let location: Location
+    let mine: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            Button { NSWorkspace.shared.open(location.mapsURL) } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    LocationMap(location: location, from: message.from, live: location.isSharing(at: context.date))
+                        .frame(height: 140)
+                        .allowsHitTesting(false)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(location.title(from: message.from, mine: mine, now: context.date))
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                        if let detail = location.detail(now: context.date) {
+                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                .frame(width: 260)
+                .background(Color(light: 0xE9E9EB, dark: 0x3A3A3C))
+                .clipShape(.rect(cornerRadius: 16))
+            }
+            .buttonStyle(.plain)
+            .help("Open in Maps")
+        }
     }
 }

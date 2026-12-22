@@ -144,6 +144,10 @@ struct Envelope {
     /// The sender's device (1 = their phone). Absent from envelopes queued before devices existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<u32>,
+    /// What only its newest copy matters for, such as a live location's position: a newer envelope
+    /// with the same key takes the waiting one's place (see `NewEnvelope::replaces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +166,10 @@ struct NewEnvelope {
     /// Which of their devices; left out means their phone (device 1).
     #[serde(default)]
     device: Option<u32>,
+    /// Only the newest envelope with this key matters (a live location's position): one from the same
+    /// sender still waiting with it is dropped. Left out (older apps), every envelope is kept.
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 /// A device linked to a person's phone (device 1, which lives in the older maps of `Store`).
@@ -468,11 +476,18 @@ fn render_metrics(store: &Store, m: &Metrics, data_bytes: u64, photo_bytes: u64,
     let opened = photos.count() as u64 - unopened;
     let play_on = store.play.values().filter(|p| matches!(p, Play::On { .. })).count() as u64;
     let play_requested = store.play.values().filter(|p| matches!(p, Play::Requested { .. })).count() as u64;
-    gauge("complice_couples", "Couples with at least one paired phone, and with both.", &[("{state=\"any\"}", couples), ("{state=\"complete\"}", complete)]);
+    // Onboarding funnel: each state is a subset of the one before.
+    let both = |code: &str, m: &HashMap<String, String>, of: &dyn Fn(&str, &str) -> bool| m.len() == 2 && m.keys().all(|n| of(code, n));
+    let has_keys = |c: &str, n: &str| store.keys.get(c).is_some_and(|k| k.contains_key(n));
+    let has_push = |c: &str, n: &str| has_keys(c, n) && store.devices.get(c).is_some_and(|d| d.contains_key(n));
+    let secured = store.members.iter().filter(|(c, m)| both(c, m, &has_keys)).count() as u64;
+    let push = store.members.iter().filter(|(c, m)| both(c, m, &has_push)).count() as u64;
+    gauge("complice_couples", "Couples by onboarding step: one phone paired, both, both with Signal keys, both also with push.", &[("{state=\"any\"}", couples), ("{state=\"complete\"}", complete), ("{state=\"secured\"}", secured), ("{state=\"push\"}", push)]);
     gauge("complice_phones_paired", "Phones paired to a couple.", &[("", phones)]);
     gauge("complice_invites_open", "Couple codes and invites not used yet.", &[("", store.invites.len() as u64)]);
     gauge("complice_devices_registered", "Phones that allowed push notifications.", &[("", store.devices.values().map(|d| d.len() as u64).sum())]);
     gauge("complice_photos", "Photo records on the server.", &[("{state=\"unopened\"}", unopened), ("{state=\"opened\"}", opened)]);
+    gauge("complice_inbox_fullest", "Longest queue for one device; sends to it fail at MAX_QUEUE.", &[("", store.inbox.values().flat_map(|i| i.values()).map(|v| v.len() as u64).max().unwrap_or(0))]);
     gauge("complice_inbox_waiting", "Encrypted envelopes (messages, moods, photo keys) not yet fetched.", &[("", store.inbox.values().flat_map(|i| i.values()).map(|v| v.len() as u64).sum())]);
     gauge("complice_play_mood", "Couples in Play Mood, or invited to it.", &[("{state=\"on\"}", play_on), ("{state=\"requested\"}", play_requested)]);
     gauge("complice_storage_bytes", "Bytes on the data volume.", &[("{kind=\"store\"}", data_bytes), ("{kind=\"photos\"}", photo_bytes)]);
@@ -689,12 +704,16 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
         return Err((StatusCode::BAD_REQUEST, "a device doesn't send to itself"));
     }
     let queue = inbox_mut(&mut store, code, &to, device).ok_or((StatusCode::NOT_FOUND, "no such device: it was unlinked"))?;
+    let replaces = e.replaces.filter(|key| valid_id(key));
+    if let Some(key) = &replaces {
+        drop_replaced(queue, &from, key);
+    }
     if queue.len() >= MAX_QUEUE {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "your partner's inbox is full"));
     }
     // An id that isn't valid only means the envelope can't be taken back: it's still delivered.
     let id = e.id.filter(|id| valid_id(id)).unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device) });
+    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device), replaces });
     app.save(&store).await?;
     app.changed(code, &member.name, member.device);
     // Only the device it's for: an app that sends to every device would otherwise push each one N times.
@@ -754,6 +773,11 @@ fn take_back(queue: &mut Vec<Envelope>, id: &str, me: &str) -> bool {
 }
 
 /// A client-chosen id becomes a file name or a URL path segment: only letters, digits and dashes.
+/// A newer envelope with `key` is on its way: the one from `from` still waiting with it goes.
+fn drop_replaced(queue: &mut Vec<Envelope>, from: &str, key: &str) {
+    queue.retain(|waiting| waiting.from != from || waiting.replaces.as_deref() != Some(key));
+}
+
 fn valid_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
@@ -1631,7 +1655,7 @@ mod tests {
 
     #[test]
     fn only_my_waiting_envelope_is_taken_back() {
-        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None };
+        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None, replaces: None };
         let mut queue = vec![e("m1", "Tom"), e("m1", "Tom"), e("m2", "Tom"), e("m1", "Bella")];
         assert!(take_back(&mut queue, "m1", "Tom"));
         assert_eq!(queue.iter().map(|e| (e.id.as_str(), e.from.as_str())).collect::<Vec<_>>(), [("m2", "Tom"), ("m1", "Bella")]);
@@ -1643,6 +1667,10 @@ mod tests {
     fn metrics_count_without_naming_anyone() {
         let mut store = Store::default();
         store.members.insert("c".into(), HashMap::from([("Tom".into(), "k1".into()), ("Bella".into(), "k2".into())]));
+        store.members.insert("d".into(), HashMap::from([("Ana".into(), "k3".into()), ("Leo".into(), "k4".into())]));
+        store.keys.insert("c".into(), HashMap::from([("Tom".into(), bundle(1)), ("Bella".into(), bundle(1))]));
+        store.keys.insert("d".into(), HashMap::from([("Ana".into(), bundle(1))]));
+        store.devices.insert("c".into(), HashMap::from([("Tom".into(), Device { token: "t".into(), sandbox: false })]));
         store.photos.insert("c".into(), vec![Photo { id: "p".into(), from: "Tom".into(), ..Default::default() }]);
         store.play.insert("c".into(), Play::On { since: 1 });
         let m = Metrics::default();
@@ -1653,8 +1681,10 @@ mod tests {
         }
         let text = render_metrics(&store, &m, 10, 20, true, false);
         for line in [
-            "complice_couples{state=\"complete\"} 1",
-            "complice_phones_paired 2",
+            "complice_couples{state=\"complete\"} 2",
+            "complice_couples{state=\"secured\"} 1",
+            "complice_couples{state=\"push\"} 0",
+            "complice_phones_paired 4",
             "complice_photos{state=\"unopened\"} 1",
             "complice_play_mood{state=\"on\"} 1",
             "complice_storage_bytes{kind=\"photos\"} 20",
@@ -1897,7 +1927,7 @@ mod tests {
         pair(&mut s, "code", "bella", "k-bella", false, 0).unwrap();
         s.invites.insert("l".into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
         join_link(&mut s, "l", "k-mac", "".into(), 0).unwrap();
-        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1) };
+        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: None };
         inbox_mut(&mut s, &couple, "tom", 1).unwrap().push(e("to-phone"));
         inbox_mut(&mut s, &couple, "tom", 2).unwrap().push(e("to-mac"));
         assert!(inbox_mut(&mut s, &couple, "tom", 3).is_none(), "no such device");
@@ -1925,6 +1955,16 @@ mod tests {
         assert!(forwards("tom", 1, Event::Changed, "bella", 1));
         assert!(!forwards("tom", 1, Event::Typing(true), "tom", 2), "I don't see my own typing");
         assert!(forwards("tom", 2, Event::Typing(true), "bella", 1));
+    }
+
+    #[test]
+    fn a_newer_live_location_takes_the_waiting_ones_place() {
+        let e = |id: &str, from: &str, replaces: Option<&str>| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: replaces.map(Into::into) };
+        let mut queue = vec![e("m1", "tom", None), e("l1", "tom", Some("location-a")), e("l2", "tom", Some("location-b")), e("x", "bella", Some("location-a"))];
+        drop_replaced(&mut queue, "tom", "location-a");
+        assert_eq!(queue.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["m1", "l2", "x"], "only Tom's waiting copy of that location goes");
+        let json = serde_json::to_string(&e("m", "tom", None)).unwrap();
+        assert!(!json.contains("replaces"), "an envelope without a key looks as it did");
     }
 
     #[test]

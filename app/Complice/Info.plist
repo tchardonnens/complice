@@ -31,8 +31,6 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>ITSAppUsesNonExemptEncryption</key>
-	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>When there's no internet, Complice can send your messages straight to your partner's phone nearby.</string>
 	<key>NSBonjourServices</key>
@@ -46,8 +44,14 @@
 	<string>Complice uses Face ID to unlock when Screen Lock is on.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>When there's no internet, Complice can send your messages straight to your partner's phone nearby.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Complice shares your location with your partner when you send it, and keeps a live location up to date until it ends.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Complice saves a Play Mood photo to your library when its sender allows it.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

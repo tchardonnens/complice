@@ -8,6 +8,8 @@ struct CompliceApp: App {
     init() {
         // The server is public now; the share extension reads the same setting once the app has run.
         if sharedDefaults.string(forKey: "server") == tailnetServer { sharedDefaults.set(defaultServer, forKey: "server") }
+        // A live location I was sharing goes on, also when iOS relaunched the app in the background for it.
+        LocationSharing.shared.resume()
     }
 
     var body: some Scene {
@@ -82,6 +84,7 @@ struct MainView: View {
             }
         }
         .environment(model)
+        .onAppear { LocationSharing.shared.moved = { [model] id, location in model.showLocation(id, location) } }
         // Live only while active: leaving the foreground cancels the task, which closes the socket.
         .task(id: scenePhase) {
             if scenePhase == .active { await model.stayLive() }

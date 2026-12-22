@@ -100,14 +100,20 @@ Tracking: **No**. Data collected, each **linked to the user**, used for **App Fu
 | Contact Info › Name | The display name each partner picks, which the server stores. |
 | Identifiers › User ID | Each phone's public key, which identifies it to the server. |
 
-Not collected: messages, photos, moods and reactions are end-to-end encrypted, and the server can't read
+Not collected: messages, photos, moods, reactions and shared locations are end-to-end encrypted, and the server can't read
 them, which Apple does not count as collection. GIF searches pass through the server to GIPHY and are not kept.
 
 ## Export compliance
 
-`ITSAppUsesNonExemptEncryption` is true. The French declaration is filed with ANSSI; once App Store
-Connect approves the documentation, add its key to both apps in `project.yml` as
-`ITSEncryptionExportComplianceCode`.
+The app uses non-exempt encryption (Signal protocol), and the French declaration is filed with ANSSI. Apple is still
+reviewing the documentation in App Store Connect, so there is no key value yet, and an upload that sets
+`ITSAppUsesNonExemptEncryption` to true without one is refused.
+
+Until then the iPhone app leaves the key out, and App Store Connect asks about encryption for each build. Answer
+truthfully: yes, it uses non-exempt encryption, and attach the approved documentation. Never set the key to false.
+
+Once Apple approves, add both keys to both apps in `project.yml`: `ITSAppUsesNonExemptEncryption: true` and
+`ITSEncryptionExportComplianceCode` with the key value.
 
 ## App Review
 
@@ -129,3 +135,5 @@ Sign-in required: **No** (there is no account). The notes below give the reviewe
 > Age: Complice is for people 13 and older. Where iOS says age assurance applies, the app asks for the age range with the Declared Age Range API and stays closed to anyone under 13.
 >
 > Encryption: messages use the Signal Protocol (libsignal). Notifications are optional. Bluetooth and local network are used only to send messages to the partner's phone nearby when there is no internet; trying it needs two iPhones near each other with no internet.
+>
+> Location: only when you share it, from ＋ › Location. The background location mode is for Share Live Location, which keeps sending your position to your partner (end-to-end encrypted) for the 1 to 12 hours you choose, or until you tap Stop Sharing; iOS shows the location indicator meanwhile.

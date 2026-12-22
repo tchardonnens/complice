@@ -14,6 +14,9 @@ enum Payload: Codable {
     case catchUp(ids: [String])
     /// The sender's reaction to a message; nil takes it back. Older builds can't read it and drop it.
     case reaction(id: String, emoji: String?)
+    /// A live location moved, or stopped (`stoppedAt`): the newest word about the message `id`.
+    /// Older builds can't read it and drop it: they keep showing the message's text and link.
+    case location(id: String, location: Location)
 
     // Only between my own devices (my phone and a linked Mac), to stay in step. A device on an
     // older build drops them: it just doesn't mirror that change.
@@ -28,6 +31,8 @@ enum Payload: Codable {
     case unsentElsewhere(id: String)
     /// The partner's receipt as my other device got it, in case the partner's build sent it only there.
     case receiptElsewhere(kind: ReceiptKind, ids: [String])
+    /// My live location as my phone sent it to the partner.
+    case locatedElsewhere(id: String, location: Location)
 
     /// What my other devices get when I send this to the partner; nil when they need nothing.
     var forMyOtherDevices: Payload? {
@@ -35,6 +40,7 @@ enum Payload: Codable {
         case .message(let message): .sent(message)
         case .reaction(let id, let emoji): .reactedElsewhere(id: id, emoji: emoji)
         case .receipt(kind: .seen, ids: let ids): .seenElsewhere(ids: ids)
+        case .location(let id, let location): .locatedElsewhere(id: id, location: location)
         default: nil
         }
     }
@@ -42,8 +48,16 @@ enum Payload: Codable {
     /// Payloads only my own devices send; one from the partner is ignored.
     var isBetweenMyDevices: Bool {
         switch self {
-        case .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere: true
+        case .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere, .locatedElsewhere: true
         default: false
+        }
+    }
+
+    /// Only the newest of these matters while they wait on the server: a live location's position.
+    var replaces: String? {
+        switch self {
+        case .location(let id, _), .locatedElsewhere(let id, _): "location-" + id
+        default: nil
         }
     }
 }
@@ -235,9 +249,9 @@ enum SecureChannel {
         let theirs = devices.filter { $0.name != myName && $0.ready != false }.sorted { $0.device < $1.device }
         guard let phone = theirs.first, phone.device == 1 else { throw ChannelError.partnerNotReady }
         // Their phone must have it, as always; their other devices get it if they can.
-        try await deliver(plaintext, to: phone, id: messageID, message: messageID != nil)
+        try await deliver(plaintext, to: phone, id: messageID, message: messageID != nil, replaces: payload.replaces)
         for device in theirs.dropFirst() {
-            do { try await deliver(plaintext, to: device, id: messageID, message: messageID != nil) } catch { print("not delivered to \(device): \(error)") }
+            do { try await deliver(plaintext, to: device, id: messageID, message: messageID != nil, replaces: payload.replaces) } catch { print("not delivered to \(device): \(error)") }
         }
         if let mirror = payload.forMyOtherDevices { await sendToMyOtherDevices(mirror, id: messageID) }
     }
@@ -248,13 +262,13 @@ enum SecureChannel {
               let plaintext = try? JSONEncoder().encode(payload) else { return }
         let me = known.1
         for device in devices where device.name == myName && device.device != me && device.ready != false {
-            do { try await deliver(plaintext, to: device, id: id, message: false) } catch { print("not mirrored to \(device): \(error)") }
+            do { try await deliver(plaintext, to: device, id: id, message: false, replaces: payload.replaces) } catch { print("not mirrored to \(device): \(error)") }
         }
     }
 
     /// Encrypts for one device (starting a session with it first if there's none) and sends it:
     /// straight to the partner's phone when it's nearby, else through the server.
-    private static func deliver(_ plaintext: Data, to device: DeviceRef, id: String?, message: Bool) async throws {
+    private static func deliver(_ plaintext: Data, to device: DeviceRef, id: String?, message: Bool, replaces: String? = nil) async throws {
         let address = try ProtocolAddress(name: device.name, deviceId: device.device)
         if try withState({ try $0.loadSession(for: address, context: context) == nil }) {
             try await startSession(with: device)
@@ -265,7 +279,7 @@ enum SecureChannel {
             return (message.messageType.rawValue, message.serialize())
         }
         if device.name != myName, device.device == 1, let direct, await direct(kind, body.base64EncodedString()) { return }
-        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: message, id: id, to: device)
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: message, id: id, to: device, replaces: replaces)
     }
 
     /// Fetches one device's bundle (using up one of its one-time prekeys) and runs PQXDH with it.
@@ -337,7 +351,7 @@ enum SecureChannel {
         if let direct, await direct(kind, body.base64EncodedString()) { return }
         var messageID: String?
         if case .message(let message) = payload { messageID = message.id }
-        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: messageID != nil, id: messageID)
+        try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: messageID != nil, id: messageID, replaces: payload.replaces)
     }
 
     /// Fetches the partner's bundle (using up one of their one-time prekeys) and runs PQXDH.
@@ -469,7 +483,8 @@ enum SecureChannel {
         switch payload {
         case .mood(let mood): state.partnerMood = mood
         case .photoKey(let id, let key): state.photoKeys[id] = key
-        case .message, .receipt, .catchUp, .reaction, .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere: return false
+        case .message, .receipt, .catchUp, .reaction, .sent, .seenElsewhere, .reactedElsewhere, .unsentElsewhere, .receiptElsewhere,
+             .location, .locatedElsewhere: return false
         }
         return true
     }
@@ -485,6 +500,7 @@ enum SecureChannel {
         case .reactedElsewhere(let id, let emoji): conversation.react(id, mine: true, emoji)
         case .unsentElsewhere(let id): conversation.messages?.removeAll { $0.id == id }
         case .receiptElsewhere(let kind, let ids): conversation.apply(kind, ids, now: .now)
+        case .location(let id, let location), .locatedElsewhere(let id, let location): conversation.move(id, to: location)
         case .mood, .photoKey: break
         }
     }
@@ -640,7 +656,14 @@ enum SecureChannel {
 
     /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
     static func resend(_ message: ChatMessage) async throws {
-        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo, media: message.media, link: message.link, ask: message.ask)))
+        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo, media: message.media, link: message.link, ask: message.ask, location: message.location)))
+    }
+
+    /// Sends where my live location is now (or that it stopped) and keeps it on my copy. A move
+    /// that can't go is dropped: the next one carries the newer position anyway.
+    static func moveLocation(_ id: String, to location: Location) async throws {
+        try conversation.change { $0.move(id, to: location) }
+        try await send(.location(id: id, location: location))
     }
 
     /// Marks `seen` as shown on screen and deletes vanished messages; returns what's left.

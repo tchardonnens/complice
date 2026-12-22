@@ -45,6 +45,10 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// What the sender asks the partner for: "photo" for now. A string, so a kind a later build adds
     /// still decodes. Older builds don't know this key and show `text`, which asks in plain words.
     var ask: String? = nil
+    /// A place on a map: where the sender is or a place they picked, or, with `liveUntil`, where they
+    /// are as they move. Older builds don't know this key and show `text`, which says where in words
+    /// and with an Apple Maps link (see `Location.fallback`).
+    var location: Location? = nil
 
     static let photoAsk = "photo"
     /// What an ask for a photo says, on every build: older ones show just this.
@@ -56,6 +60,7 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     /// What the message says in a quote, the reply bar or VoiceOver: the text, or what was sent.
     var summary: String {
         if asksForPhoto { return "Asked for a photo" }
+        if let location { return location.isLive ? "Live location" : location.name ?? "Location" }
         return switch media?.kind {
         case Media.gif: "GIF"
         case Media.sticker: "Sticker"
@@ -65,6 +70,98 @@ struct ChatMessage: Codable, Equatable, Identifiable {
 
     /// The sticker or GIF this build can draw; nil for text, or a kind from a newer build.
     var shownMedia: Media? { media.flatMap { $0.kind == Media.gif || $0.kind == Media.sticker ? $0 : nil } }
+
+    /// When it starts its 30 seconds: when it was seen, except that a live location stays while it's
+    /// live and starts them when it ends.
+    var vanishClock: Date? {
+        guard let seenAt else { return nil }
+        guard let ends = location?.liveEnds else { return seenAt }
+        return max(seenAt, ends)
+    }
+
+    /// The one disappearing rule (`hasVanished`), with a live location kept while it's live.
+    func vanished(playOn: Bool, now: Date) -> Bool {
+        hasVanished(seenAt: vanishClock, play: play, playOn: playOn, now: now)
+    }
+}
+
+/// A shared place: a moment's position, a picked place, or a live position that moves until
+/// `liveUntil` or until the sender stops it. A live one moves by `Payload.location`, which carries the
+/// same message id and a newer `Location`.
+struct Location: Codable, Equatable {
+    var latitude: Double
+    var longitude: Double
+    /// How far off the position may be, in metres; nil for a picked place.
+    var accuracy: Double? = nil
+    /// A picked place's name and address, as Apple Maps gives them.
+    var name: String? = nil
+    var address: String? = nil
+    /// When this position was taken.
+    var at: Date? = nil
+    /// Live: when it stops on its own. nil for a one-off location.
+    var liveUntil: Date? = nil
+    /// Live: when the sender stopped it early.
+    var stoppedAt: Date? = nil
+
+    var isLive: Bool { liveUntil != nil }
+
+    /// When a live location stops moving: its end, or when it was stopped. nil for a one-off one.
+    var liveEnds: Date? {
+        guard let liveUntil else { return nil }
+        return min(liveUntil, stoppedAt ?? liveUntil)
+    }
+
+    func isSharing(at now: Date) -> Bool { liveEnds.map { $0 > now } ?? false }
+
+    /// The place in Apple Maps, for older builds' text and for Open in Maps.
+    var mapsURL: URL {
+        var parts = URLComponents(string: "https://maps.apple.com/")!
+        let ll = String(format: "%.6f,%.6f", latitude, longitude)
+        parts.queryItems = [URLQueryItem(name: "ll", value: ll), URLQueryItem(name: "q", value: name ?? (isLive ? "Live location" : "Shared location"))]
+        return parts.url!
+    }
+
+    /// A newer word about the same live location: the newest position, and a stop once there is one.
+    func updated(by newer: Location) -> Location {
+        var next = (newer.at ?? .distantPast) >= (at ?? .distantPast) ? newer : self
+        next.stoppedAt = [stoppedAt, newer.stoppedAt].compactMap { $0 }.min()
+        next.liveUntil = liveUntil ?? newer.liveUntil
+        return next
+    }
+
+    /// The message's text, for builds from before locations: where, in words, with a link to Apple Maps.
+    func fallback(until: String? = nil) -> String {
+        if isLive {
+            return "📍 Sharing my live location\(until.map { " until \($0)" } ?? ""). Update Complice to follow it: \(mapsURL.absoluteString)"
+        }
+        let what = [name, address].compactMap { $0 }.joined(separator: ", ")
+        return "📍 \(what.isEmpty ? "My location" : what): \(mapsURL.absoluteString)"
+    }
+
+    /// How many hours a live location can last, as offered when starting one.
+    static let liveHours = [1, 4, 8, 12]
+
+    /// What its bubble says, under the map: what it is…
+    func title(from: String, mine: Bool, now: Date) -> String {
+        if isLive {
+            if !isSharing(at: now) { return "Live location ended" }
+            return mine ? "Sharing your live location" : "\(from)'s live location"
+        }
+        return name ?? (mine ? "Your location" : "\(from)'s location")
+    }
+
+    /// …and, below that, until when it's live and how fresh it is, when it ended, or the address.
+    func detail(now: Date) -> String? {
+        let time = Date.FormatStyle(date: .omitted, time: .shortened)
+        if let ends = liveEnds {
+            guard ends > now else { return "Ended at \(ends.formatted(time))" }
+            let updated = at.map { now.timeIntervalSince($0) < 60 ? "just now" : $0.formatted(.relative(presentation: .named)) }
+            return ["Until \(ends.formatted(time))", updated.map { "updated \($0)" }].compactMap { $0 }.joined(separator: " · ")
+        }
+        if let address { return address }
+        if let accuracy, name == nil { return "Accurate to \(Int(accuracy.rounded())) m" }
+        return nil
+    }
 }
 
 /// What a link's card shows: from the page's OpenGraph tags, or for an X post its text and author.
@@ -359,12 +456,14 @@ enum API {
     /// `id`: a message's own id, so it can be taken back while it waits (`unsendEnvelope`).
     /// `to` and `device`: one device of the couple (left out: the partner's phone, as older builds
     /// send). Only an app that got a device list from the server passes them.
-    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil, to: DeviceRef? = nil) async throws {
-        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String?; let to: String?; let device: UInt32? }
+    /// `replaces`: only the newest envelope with this key matters (a live location's position), so
+    /// the server drops one still waiting with it. An older server ignores it and keeps them all.
+    static func sendEnvelope(kind: UInt8, body: String, message: Bool, id: String? = nil, to: DeviceRef? = nil, replaces: String? = nil) async throws {
+        struct New: Encodable { let kind: UInt8; let body: String; let message: Bool; let id: String?; let to: String?; let device: UInt32?; let replaces: String? }
         var req = try request(url("inbox"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id, to: to?.name, device: to?.device))
+        req.httpBody = try JSONEncoder().encode(New(kind: kind, body: body, message: message, id: id, to: to?.name, device: to?.device, replaces: replaces))
         _ = try await fetch(req)
     }
 
