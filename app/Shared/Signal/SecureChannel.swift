@@ -54,11 +54,18 @@ enum Payload: Codable {
     }
 
     /// Only the newest of these matters while they wait on the server: a live location's position.
+    /// Not its stop: a position that was still on its way would take the stop's place.
     var replaces: String? {
         switch self {
-        case .location(let id, _), .locatedElsewhere(let id, _): "location-" + id
+        case .location(let id, let location), .locatedElsewhere(let id, let location): location.stoppedAt == nil ? "location-" + id : nil
         default: nil
         }
+    }
+
+    /// May go straight to the partner's phone nearby. Not a photo's key: the link can drop before the
+    /// key lands, and the photo, which goes through the server, could then never be opened.
+    var mayGoNearby: Bool {
+        if case .photoKey = self { false } else { true }
     }
 }
 
@@ -66,12 +73,15 @@ enum ChannelError: LocalizedError {
     case identityChanged(partner: String)
     case partnerNotReady
     case photoKeyMissing
+    /// Deleted here, but an earlier copy may have reached the partner's phone.
+    case mayHaveArrived
 
     var errorDescription: String? {
         switch self {
         case .identityChanged(let partner): "\(partner)'s safety number changed. Review it in Settings before sending."
         case .partnerNotReady: "Your partner hasn't finished setting up Complice yet. Once they've joined with your code, this will go through."
         case .photoKeyMissing: "This photo's key hasn't arrived yet. Pull to refresh, then try again."
+        case .mayHaveArrived: "It's deleted here, but a copy may already have reached your partner's phone."
         }
     }
 }
@@ -124,20 +134,18 @@ enum SecureChannel {
 
     // MARK: This phone with the server
 
-    nonisolated(unsafe) private static var cachedDeviceKey: (URL, Curve25519.Signing.PrivateKey)?
-
     /// The Ed25519 key that signs every request, made on first use. It never leaves the phone; the
     /// server knows the phone (and so who is asking) by its public half.
     static func deviceKey() throws -> Curve25519.Signing.PrivateKey {
-        if let (url, key) = cachedDeviceKey, url == stateURL { return key }
-        let key = try withState { store in
+        // Read each time (the state file keeps it in memory): a widget or extension that outlives Leave
+        // Couple must sign with the keys the phone has now.
+        if let raw = try crypto.read({ $0.device?.key }) { return try Curve25519.Signing.PrivateKey(rawRepresentation: raw) }
+        return try withState { store in
             if let raw = store.state.device?.key { return try Curve25519.Signing.PrivateKey(rawRepresentation: raw) }
             let key = Curve25519.Signing.PrivateKey()
             store.state.device = DeviceKey(key: key.rawRepresentation)
             return key
         }
-        cachedDeviceKey = (stateURL, key)
-        return key
     }
 
     /// Joins the couple with the code from setup (or a partner's invite), once per device key.
@@ -153,11 +161,7 @@ enum SecureChannel {
 
     /// Forgets this phone's keys and conversation, as a reinstall would.
     static func reset() throws {
-        cachedDeviceKey = nil
-        try? FileManager.default.removeItem(at: conversationURL)
-        try? FileManager.default.removeItem(at: stateURL)
-        crypto.forget()
-        conversation.forget()
+        try crypto.delete { try conversation.delete() }
     }
 
     // MARK: Linking a device
@@ -238,26 +242,66 @@ enum SecureChannel {
     /// Sends to the partner, and mirrors what my other devices need to them. With a device list
     /// from the server, each device gets its own copy; without one (an older server, or nobody has
     /// linked a device), only the partner's phone, as before.
-    static func send(_ payload: Payload) async throws {
+    /// One at a time, in the order asked: two at once could reach the server the other way round, and
+    /// the partner would keep the older mood or reaction. `check` runs when its turn comes.
+    /// `envelope`: the id on the server for a message, when it isn't the message's own.
+    static func send(_ payload: Payload, envelope: String? = nil, check: () throws -> Void = {}) async throws {
+        try await inTurn {
+            try check()
+            try await sendNow(payload, envelope: envelope)
+        }
+    }
+
+    private static let turn = Turn()
+
+    private static func inTurn(_ body: () async throws -> Void) async throws {
+        await turn.take()
+        do { try await body() } catch {
+            await turn.pass()
+            throw error
+        }
+        await turn.pass()
+    }
+
+    /// Lets one send through at a time, first come first served.
+    private actor Turn {
+        private var taken = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        func take() async {
+            guard taken else { taken = true; return }
+            await withCheckedContinuation { waiting.append($0) }
+        }
+
+        func pass() {
+            if waiting.isEmpty { taken = false } else { waiting.removeFirst().resume() }
+        }
+    }
+
+    private static func sendNow(_ payload: Payload, envelope: String?) async throws {
         let (devices, me) = try crypto.read { ($0.devices, $0.deviceId ?? 1) }
         guard let devices, me != 1 || devices.contains(where: { $0.device != 1 }) else {
-            return try await sendToPartnerPhone(payload)
+            return try await sendToPartnerPhone(payload, envelope: envelope)
         }
         let plaintext = try JSONEncoder().encode(payload)
         var messageID: String?
-        if case .message(let message) = payload { messageID = message.id }
+        if case .message(let message) = payload { messageID = envelope ?? message.id }
         let theirs = devices.filter { $0.name != myName && $0.ready != false }.sorted { $0.device < $1.device }
         guard let phone = theirs.first, phone.device == 1 else { throw ChannelError.partnerNotReady }
         // Their phone must have it, as always; their other devices get it if they can.
-        try await deliver(plaintext, to: phone, id: messageID, message: messageID != nil, replaces: payload.replaces)
+        try await deliver(plaintext, to: phone, id: messageID, message: messageID != nil, replaces: payload.replaces, nearby: payload.mayGoNearby)
         for device in theirs.dropFirst() {
             do { try await deliver(plaintext, to: device, id: messageID, message: messageID != nil, replaces: payload.replaces) } catch { print("not delivered to \(device): \(error)") }
         }
-        if let mirror = payload.forMyOtherDevices { await sendToMyOtherDevices(mirror, id: messageID) }
+        if let mirror = payload.forMyOtherDevices { await mirrorNow(mirror, id: messageID) }
     }
 
     /// Sends to my own other devices only, as far as each can be reached.
-    static func sendToMyOtherDevices(_ payload: Payload, id: String? = nil) async {
+    static func sendToMyOtherDevices(_ payload: Payload) async {
+        try? await inTurn { await mirrorNow(payload, id: nil) }
+    }
+
+    private static func mirrorNow(_ payload: Payload, id: String?) async {
         guard let known = try? crypto.read({ ($0.devices, $0.deviceId ?? 1) }), let devices = known.0,
               let plaintext = try? JSONEncoder().encode(payload) else { return }
         let me = known.1
@@ -268,7 +312,7 @@ enum SecureChannel {
 
     /// Encrypts for one device (starting a session with it first if there's none) and sends it:
     /// straight to the partner's phone when it's nearby, else through the server.
-    private static func deliver(_ plaintext: Data, to device: DeviceRef, id: String?, message: Bool, replaces: String? = nil) async throws {
+    private static func deliver(_ plaintext: Data, to device: DeviceRef, id: String?, message: Bool, replaces: String? = nil, nearby: Bool = true) async throws {
         let address = try ProtocolAddress(name: device.name, deviceId: device.device)
         if try withState({ try $0.loadSession(for: address, context: context) == nil }) {
             try await startSession(with: device)
@@ -278,7 +322,7 @@ enum SecureChannel {
             let message = try signalEncrypt(message: plaintext, for: address, localAddress: try localAddress(store), sessionStore: store, identityStore: store, context: context)
             return (message.messageType.rawValue, message.serialize())
         }
-        if device.name != myName, device.device == 1, let direct, await direct(kind, body.base64EncodedString()) { return }
+        if nearby, device.name != myName, device.device == 1, let direct, await direct(kind, body.base64EncodedString()) { return }
         try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: message, id: id, to: device, replaces: replaces)
     }
 
@@ -337,7 +381,7 @@ enum SecureChannel {
     }
 
     /// The partner's phone only: how every message went before devices.
-    private static func sendToPartnerPhone(_ payload: Payload) async throws {
+    private static func sendToPartnerPhone(_ payload: Payload, envelope: String?) async throws {
         let plaintext = try JSONEncoder().encode(payload)
         if try crypto.read({ $0.session == nil }) {
             try await startSession()
@@ -348,9 +392,9 @@ enum SecureChannel {
             let message = try signalEncrypt(message: plaintext, for: partner, localAddress: me, sessionStore: store, identityStore: store, context: context)
             return (message.messageType.rawValue, message.serialize())
         }
-        if let direct, await direct(kind, body.base64EncodedString()) { return }
+        if payload.mayGoNearby, let direct, await direct(kind, body.base64EncodedString()) { return }
         var messageID: String?
-        if case .message(let message) = payload { messageID = message.id }
+        if case .message(let message) = payload { messageID = envelope ?? message.id }
         try await API.sendEnvelope(kind: kind, body: body.base64EncodedString(), message: messageID != nil, id: messageID, replaces: payload.replaces)
     }
 
@@ -407,8 +451,9 @@ enum SecureChannel {
         await arriving?(true)
         defer { Task { await arriving?(false) } }
         let (done, changed, mirrored) = try process(envelopes)
-        if !done.isEmpty { try await API.ackInbox(done) }
+        // Even when the acknowledgement fails: what's processed isn't looked at again.
         await mirror(mirrored)
+        if !done.isEmpty { try await API.ackInbox(done) }
         if sendingReceipts { try? await sendReceipts() } // left queued on failure, so the next receive retries
         return changed
     }
@@ -595,68 +640,133 @@ enum SecureChannel {
 
     /// Sends through the ratchet, then keeps my copy: the server never stores the conversation.
     /// My copy starts vanishing when the partner's receipt says they saw it.
+    /// Behind messages already waiting in the outbox it throws `notConnectedToInternet`, so that
+    /// they all arrive in order: the caller lets it wait with them.
     static func sendMessage(_ message: ChatMessage) async throws {
-        try await send(.message(message))
-        try conversation.change { c in
-            var mine = message
-            // shortcut: a partner on a build without receipts never confirms, so my copy vanishes from sending,
-            // as before. Remove once both phones send receipts.
-            if c.partnerSendsReceipts != true { mine.seenAt = .now }
-            c.outbox?.removeAll { $0.id == message.id } // one write, so it's never shown twice
-            c.addMessage(mine)
+        try await send(.message(message)) {
+            if try conversation.read({ $0.outbox?.isEmpty == false }) { throw URLError(.notConnectedToInternet) }
         }
+        try conversation.change { $0.sent(message, now: .now) }
     }
 
     /// Keeps a message that can't go now; `flushOutbox` sends it when there's a way.
-    static func enqueue(_ message: ChatMessage) throws {
-        try conversation.change { $0.outbox = ($0.outbox ?? []) + [message] }
+    /// `mayHaveArrived`: its send was cut off, so the server may have it all the same.
+    static func enqueue(_ message: ChatMessage, mayHaveArrived: Bool = false) throws {
+        try conversation.change { c in
+            c.outbox = (c.outbox ?? []) + [message]
+            if mayHaveArrived { c.mayHaveArrived(message.id) }
+        }
     }
 
-    nonisolated(unsafe) private static var flushing = false
+    /// One flush at a time; one asked for meanwhile makes the running one look again before it ends.
+    nonisolated(unsafe) private static var flush = (running: false, again: false)
+    private static let flushLock = NSLock()
 
     /// Sends what waited, oldest first, nearby or through the server: first the list of what's
-    /// coming (so the partner's phone can say it's catching up), then each message. Stops at the
-    /// first that can't go; the rest wait for the next try.
-    static func flushOutbox() async throws {
-        guard !flushing else { return }
-        flushing = true
-        defer { flushing = false }
-        let waiting = try conversation.read { $0.outbox ?? [] }
-        guard !waiting.isEmpty else { return }
-        try await send(.catchUp(ids: waiting.map(\.id)))
-        for message in waiting {
-            try await sendMessage(message)
+    /// coming (so the partner's phone can say it's catching up), then each message, those written
+    /// meanwhile too. Stops at the first that can't go; the rest wait for the next try.
+    /// Returns the messages deleted while they were on their way but too late: they're back.
+    @discardableResult
+    static func flushOutbox() async throws -> [ChatMessage] {
+        let mine = flushLock.withLock {
+            if flush.running { flush.again = true; return false }
+            flush = (true, false)
+            return true
         }
+        guard mine else { return [] }
+        var tooLate: [ChatMessage] = []
+        var more = true
+        while more {
+            do { tooLate += try await sendOutbox() } catch {
+                flushLock.withLock { flush = (false, false) }
+                throw error
+            }
+            more = flushLock.withLock {
+                flush = (flush.again, false)
+                return flush.running
+            }
+        }
+        return tooLate
+    }
+
+    private static func sendOutbox() async throws -> [ChatMessage] {
+        let waiting = try conversation.read { $0.outbox ?? [] }
+        guard !waiting.isEmpty else { return [] }
+        try await send(.catchUp(ids: waiting.map(\.id)))
+        var tooLate: [ChatMessage] = []
+        // Read again before each: one deleted meanwhile doesn't go, and a live location goes as it is now.
+        while let message = try conversation.read({ $0.outbox?.first }) {
+            try await send(.message(message))
+            let kept = try conversation.change { c in
+                let kept = c.outbox?.first { $0.id == message.id }
+                if let kept { c.sent(kept, now: .now) }
+                return kept
+            }
+            if let kept {
+                // It moved or stopped while its message was on its way.
+                if let location = kept.location, location != message.location { try? await send(.location(id: kept.id, location: location)) }
+                continue
+            }
+            // Deleted while it was on its way: taken back from the server too, unless they have it.
+            do {
+                try await API.unsendEnvelope(message.id, copies: partnerDeviceCount())
+                await sendToMyOtherDevices(.unsentElsewhere(id: message.id))
+            } catch {
+                try conversation.change { $0.sent(message, now: .now) }
+                tooLate.append(message)
+            }
+        }
+        return tooLate
     }
 
     /// Takes back my message before it reaches the partner's phone: from the outbox if it's still
-    /// here, else from the server's inbox. Throws `API.Failure` 404 once their phone has it.
+    /// here, else from the server's inbox. Throws `API.Failure` 404 once their phone has it, and
+    /// `mayHaveArrived` when it's deleted here but an earlier copy may have reached them.
     static func unsend(_ message: ChatMessage) async throws {
-        let waiting = try conversation.change { c in
-            guard c.outbox?.contains(where: { $0.id == message.id }) == true else { return false }
-            c.outbox?.removeAll { $0.id == message.id }
-            return true
+        let (waiting, doubt) = try conversation.change { c in
+            let waiting = c.outbox?.contains { $0.id == message.id } == true
+            let doubt = c.maybeArrived?.contains(message.id) == true
+            if waiting, !doubt { c.outbox?.removeAll { $0.id == message.id } }
+            return (waiting, doubt)
         }
-        if !waiting { try await API.unsendEnvelope(message.id, copies: partnerDeviceCount()) }
-        try conversation.change { $0.messages?.removeAll { $0.id == message.id } }
+        var certain = true
+        if !waiting || doubt {
+            do {
+                try await API.unsendEnvelope(message.id, copies: partnerDeviceCount())
+                certain = waiting || !doubt // the only copy there was, or one of several
+            } catch let error as API.Failure where error.status == 404 && waiting {
+                certain = false // it never got to the server, or it's already with them
+            }
+        }
+        try conversation.change { c in
+            c.outbox?.removeAll { $0.id == message.id }
+            c.messages?.removeAll { $0.id == message.id }
+        }
         await sendToMyOtherDevices(.unsentElsewhere(id: message.id))
+        if !certain { throw ChannelError.mayHaveArrived }
     }
 
-    /// Keeps my reaction here at once, then sends it through the ratchet; if it can't go, the
-    /// reaction it replaced comes back.
-    static func react(to id: String, with emoji: String?, replacing previous: String?) async throws {
+    /// Keeps my reaction here at once, then sends it through the ratchet.
+    static func react(to id: String, with emoji: String?) async throws {
         try conversation.change { $0.react(id, mine: true, emoji) }
-        do {
-            try await send(.reaction(id: id, emoji: emoji))
-        } catch {
-            try? conversation.change { $0.react(id, mine: true, previous) }
-            throw error
+        try await send(.reaction(id: id, emoji: emoji))
+    }
+
+    /// A reaction that couldn't go: back to `sent`, the last one that did, unless I've changed it
+    /// again meanwhile.
+    static func undoReaction(to id: String, with emoji: String?, sent: String?) throws {
+        try conversation.change { c in
+            if c.messages?.first(where: { $0.id == id })?.myReaction == emoji { c.react(id, mine: true, sent) }
         }
     }
 
     /// Sends my unconfirmed message again, through the current ratchet. Their phone shows it once.
+    /// It goes under an envelope id of its own: their phone skips an id it has already handled, also
+    /// when it couldn't decrypt what came under it.
     static func resend(_ message: ChatMessage) async throws {
-        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo, media: message.media, link: message.link, ask: message.ask, location: message.location)))
+        try conversation.change { $0.mayHaveArrived(message.id) }
+        let envelope = message.id + "-r\(Int(Date.now.timeIntervalSince1970))"
+        try await send(.message(ChatMessage(id: message.id, from: message.from, text: message.text, at: message.at, play: message.play, replyTo: message.replyTo, media: message.media, link: message.link, ask: message.ask, location: message.location)), envelope: envelope)
     }
 
     /// Sends where my live location is now (or that it stopped) and keeps it on my copy. A move
@@ -678,16 +788,29 @@ enum SecureChannel {
 
     static func photoKey(_ id: String) throws -> Data? { try crypto.read { $0.photoKeys[id] } }
 
-    /// Encrypts the photo with its own key, sends the key through Signal, then uploads the sealed
-    /// bytes under the same id, so the photo never reaches the partner without its key.
-    /// Returns the id the photo has in the conversation.
-    @discardableResult static func sendPhoto(_ jpeg: Data) async throws -> String {
-        let (sealed, key) = try PhotoCrypto.seal(jpeg)
+    /// A photo encrypted with its own key, under the id it will have in the conversation. Trying again
+    /// sends the same one, so a photo whose first upload did arrive isn't there twice.
+    struct SealedPhoto {
         let id = UUID().uuidString
-        try await send(.photoKey(id: id, key: key))
-        try await API.sendPhoto(sealed: sealed, id: id)
-        return id
+        fileprivate let sealed: Data
+        fileprivate let key: Data
+
+        init(_ jpeg: Data) throws { (sealed, key) = try PhotoCrypto.seal(jpeg) }
     }
+
+    /// Sends the key through Signal, then uploads the sealed bytes under the same id, so the photo
+    /// never reaches the partner without its key. Returns that id.
+    @discardableResult static func sendPhoto(_ photo: SealedPhoto) async throws -> String {
+        try await send(.photoKey(id: photo.id, key: photo.key))
+        do {
+            try await API.sendPhoto(sealed: photo.sealed, id: photo.id)
+        } catch let error as API.Failure where error.status == 409 {
+            // The server already has it: only the answer to an earlier try got lost.
+        }
+        return photo.id
+    }
+
+    @discardableResult static func sendPhoto(_ jpeg: Data) async throws -> String { try await sendPhoto(SealedPhoto(jpeg)) }
 
     /// The photo's JPEG. The key is checked before downloading: the server deletes a view-once
     /// photo as it hands it over, so a missing key found afterwards would lose the photo.

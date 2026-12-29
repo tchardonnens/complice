@@ -36,9 +36,14 @@ final class StateFile<Value: Codable & Equatable>: @unchecked Sendable {
         }
     }
 
-    /// Drops the cached value, after the file was deleted or replaced behind its back.
-    func forget() {
-        cacheLock.withLock { cached = nil }
+    /// Deletes the file, then does `also`, both under the lock: a change another process has started
+    /// is saved before, never after, so it can't bring the deleted value back.
+    func delete(also: () throws -> Void = {}) throws {
+        try locked(LOCK_EX) {
+            if FileManager.default.fileExists(atPath: url().path) { try FileManager.default.removeItem(at: url()) }
+            cacheLock.withLock { cached = nil }
+            try also()
+        }
     }
 
     private func locked<T>(_ mode: Int32, _ body: () throws -> T) throws -> T {

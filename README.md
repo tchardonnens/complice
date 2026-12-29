@@ -7,6 +7,7 @@ Your partner's mood also shows on your home screen widget.
 | --- | --- |
 | [`app/`](app) | The iPhone app (SwiftUI): app, widget, share extension, tests. See [app/README.md](app/README.md). |
 | [`server/`](server) | The relay server (Rust, axum). See [server/README.md](server/README.md). |
+| [`tla/`](tla) | TLA+ models of the parts where phones and server act at the same time. See [tla/README.md](tla/README.md). |
 
 The two sides share nothing but the HTTP API below. Each side builds, tests and ships on its own.
 

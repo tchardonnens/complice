@@ -140,8 +140,10 @@ extension Nearby: MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDeleg
     nonisolated func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peer: MCPeerID,
                                 withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         Task { @MainActor in
+            // Both tapped Connect: one of the two invitations goes through, the same one on both phones.
+            let bothInvited = self.state == .connecting && peer == self.partner && self.me.displayName < peer.displayName
             guard let token = self.token, context == Data(token.utf8), let session = self.session,
-                  [.listening, .looking, .found].contains(self.state)
+                  bothInvited || [.listening, .looking, .found].contains(self.state)
             else { return invitationHandler(false, nil) }
             self.partner = peer
             self.state = .connecting
