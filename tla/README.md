@@ -6,7 +6,7 @@ happen in, up to the bounds in `check.py`.
 
 ```sh
 curl -LO https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar   # needs Java
-python3 check.py tla2tools.jar            # all of them, about two minutes
+python3 check.py tla2tools.jar            # all of them, about a minute
 python3 check.py tla2tools.jar Messages   # one
 ```
 
