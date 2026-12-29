@@ -21,14 +21,46 @@ struct Conversation: Codable, Equatable {
     var expecting: [String]?
     /// When the last of those announced or arrived, so a catch-up that stalls doesn't block for ever.
     var expectingSince: Date?
+    /// Receipts for messages of mine that aren't in `messages` yet: their phone can confirm one before
+    /// the server's answer reaches mine, or before my other device hears I sent it. By message id.
+    var earlyReceipts: [String: EarlyReceipt]?
+    /// My messages of which an earlier copy may have arrived, since its send timed out or it was sent
+    /// again: deleting one can't promise that they never got it.
+    var maybeArrived: [String]?
+
+    struct EarlyReceipt: Codable, Equatable {
+        var deliveredAt: Date
+        var seenAt: Date? = nil
+    }
 
     /// Keeps the newest 2,000; a duplicate id (a retried delivery) is ignored.
     mutating func addMessage(_ message: ChatMessage) {
         var all = messages ?? []
         guard !all.contains(where: { $0.id == message.id }) else { return }
+        var message = message
+        if let early = earlyReceipts?.removeValue(forKey: message.id) {
+            message.deliveredAt = message.deliveredAt ?? early.deliveredAt
+            message.seenAt = message.seenAt ?? early.seenAt
+        }
         all.append(message)
         all.sort { $0.at < $1.at }
         messages = Array(all.suffix(2000))
+    }
+
+    /// My message has gone: it leaves the outbox and joins the conversation, in one write, so it's
+    /// never shown twice.
+    mutating func sent(_ message: ChatMessage, now: Date) {
+        var mine = message
+        // shortcut: a partner on a build without receipts never confirms, so my copy vanishes from sending,
+        // as before. Remove once both phones send receipts.
+        if partnerSendsReceipts != true { mine.seenAt = now }
+        outbox?.removeAll { $0.id == message.id }
+        addMessage(mine)
+    }
+
+    mutating func mayHaveArrived(_ id: String) {
+        guard maybeArrived?.contains(id) != true else { return }
+        maybeArrived = Array(((maybeArrived ?? []) + [id]).suffix(200))
     }
 
     /// The conversation as shown: what's stored and what's waiting to go, in time order.
@@ -79,12 +111,21 @@ struct Conversation: Codable, Equatable {
             openedByPartner = opened
             return
         }
-        guard var all = messages else { return }
+        var all = messages ?? []
         for i in all.indices where ids.contains(all[i].id) {
             all[i].deliveredAt = all[i].deliveredAt ?? now
             if kind == .seen { all[i].seenAt = all[i].seenAt ?? now }
         }
-        messages = all
+        if messages != nil { messages = all }
+        // Not here yet, or already vanished: kept for a while in case it's the first.
+        var early = earlyReceipts ?? [:]
+        for id in ids.subtracting(all.map(\.id)) {
+            var receipt = early[id] ?? EarlyReceipt(deliveredAt: now)
+            if kind == .seen { receipt.seenAt = receipt.seenAt ?? now }
+            early[id] = receipt
+        }
+        if early.count > 200 { early = Dictionary(uniqueKeysWithValues: early.sorted { $0.value.deliveredAt > $1.value.deliveredAt }.prefix(200).map { ($0.key, $0.value) }) }
+        if !early.isEmpty { earlyReceipts = early }
     }
 
     /// The partner's messages I saw on my other device: they vanish here on the same clock, and

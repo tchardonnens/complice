@@ -52,6 +52,16 @@ final class AppModel {
     var savedPhotos: Set<String> = []
     /// Optimistic changes awaiting the server; refreshes don't overwrite thread/play meanwhile.
     private var inFlight = 0
+    /// Of those, the ones `optimistic` runs, and what was on screen before the first of them.
+    @ObservationIgnored private var optimisticRunning = 0
+    @ObservationIgnored private var beforeOptimistic: (thread: [PhotoInfo], play: PlayState) = ([], PlayState())
+    /// Refreshes overlap, and one that asked earlier can answer later. Each gets a number as it asks;
+    /// `newestShown` is the last whose answer counts, so an older one doesn't bring old state back.
+    @ObservationIgnored private var refreshes = 0
+    @ObservationIgnored private var newestShown = 0
+    /// Whether Play Mood is on as the server last said; nil until it has. Play Mood messages are
+    /// deleted only when it says no, never on a guess that may be rolled back.
+    @ObservationIgnored private var serverPlayOn: Bool?
     /// iOS hasn't asked about notifications yet: the Photos tab offers to turn them on, in context
     /// rather than at launch.
     var canAskForNotifications = false
@@ -121,8 +131,10 @@ final class AppModel {
     struct Upload: Identifiable {
         let id = UUID()
         var thumbnail: PlatformImage?
-        /// The photo ready to go, kept until the server has it so a failed upload can be retried.
+        /// The photo ready to go, kept until the server has it so a failed upload can be retried…
         var jpeg: Data?
+        /// …and as it was sealed for the first try: a retry sends the same one.
+        var sealed: SecureChannel.SealedPhoto?
         /// Why it didn't go: the tile then offers Retry and Delete.
         var failed: String?
     }
@@ -165,8 +177,10 @@ final class AppModel {
         let started = Date.now
         do {
             try await SecureChannel.pairIfNeeded() // every other request is signed by the paired key
+            refreshes += 1
+            let turn = refreshes
             let sync = try await API.sync()
-            try SecureChannel.updateDevices(sync.devices, you: sync.device)
+            if turn > newestShown { try SecureChannel.updateDevices(sync.devices, you: sync.device) }
             try await SecureChannel.publishKeys(prekeysLeft: sync.prekeys)
             try await SecureChannel.receive(sync.inbox, sendingReceipts: false) { [weak self] reading in
                 self?.setReading(reading)
@@ -193,10 +207,14 @@ final class AppModel {
             withAnimation(Self.motion) {
                 partner = newSecurity.partnerMood
                 security = newSecurity
-                if inFlight == 0 {
+                if inFlight == 0, turn > newestShown {
+                    newestShown = turn
                     thread = newThread
                     play = newPlay
+                    serverPlayOn = newPlay.state == "on"
                 }
+                // Its upload failed only as far as this phone knew: it's there.
+                uploads.removeAll { $0.failed != nil && $0.sealed.map { listed.contains($0.id) } == true }
                 connectionProblem = nil
             }
             preload(newThread)
@@ -278,8 +296,9 @@ final class AppModel {
     /// Sends the messages that waited for a connection, nearby or through the server.
     func flushOutbox() async {
         guard security?.queued.isEmpty == false else { return }
-        try? await SecureChannel.flushOutbox()
+        let tooLate = (try? await SecureChannel.flushOutbox()) ?? []
         showLocal()
+        if !tooLate.isEmpty { fail("Your message wasn't deleted", why: "It already reached \(partnerName)'s phone.") }
     }
 
     /// Tries the server again after a connection problem; the banner shows progress meanwhile.
@@ -378,18 +397,28 @@ final class AppModel {
     /// rolled back and the banner says `what` didn't happen, with Retry running `retry`. A refresh
     /// afterwards settles on the server's state.
     func optimistic(_ what: String, retry: @escaping () async -> Void, _ change: () -> Void, _ action: () async throws -> Void) async {
-        let before = (thread, play)
+        if optimisticRunning == 0 { beforeOptimistic = (thread, play) }
         withAnimation(Self.motion, change)
         inFlight += 1
+        optimisticRunning += 1
         do {
             try await action()
-            inFlight -= 1
+            optimisticRunning -= 1
+            landed()
         } catch {
-            inFlight -= 1
-            withAnimation(Self.motion) { (thread, play) = before }
+            optimisticRunning -= 1
+            landed()
+            // With another still on its way, what it shows stays; the refresh after it settles both.
+            if optimisticRunning == 0 { withAnimation(Self.motion) { (thread, play) = beforeOptimistic } }
             fail(what, error, retry: retry)
         }
         await refresh()
+    }
+
+    /// Something in flight is over: a refresh that asked before now may not know about it.
+    private func landed() {
+        inFlight -= 1
+        newestShown = refreshes
     }
 
     /// Tells the user, in the banner, that `what` didn't happen.
@@ -498,20 +527,27 @@ final class AppModel {
     /// Highlights the mood and plays the haptic at once; puts the previous mood back if sending
     /// fails, and the banner offers to send it again.
     func sendMood(_ emoji: String, note: String) async {
-        let previous = sharedDefaults.string(forKey: "myMood")
+        if moodsOnTheirWay == 0 { sharedMood = sharedDefaults.string(forKey: "myMood") }
+        moodsOnTheirWay += 1
+        defer { moodsOnTheirWay -= 1 }
         withAnimation(Self.motion) { sharedDefaults.set(emoji, forKey: "myMood") }
         sentCount += 1
         do {
             try await SecureChannel.send(.mood(Mood(from: me, mood: emoji, note: note, at: .now)))
+            sharedMood = emoji
             sharedDefaults.set(Date.now, forKey: "myMoodAt")
         } catch {
             // Unless another mood was picked meanwhile.
             if sharedDefaults.string(forKey: "myMood") == emoji {
-                withAnimation(Self.motion) { sharedDefaults.set(previous, forKey: "myMood") }
+                withAnimation(Self.motion) { sharedDefaults.set(sharedMood, forKey: "myMood") }
             }
             fail("Your mood wasn't shared", error, retry: { [weak self] in await self?.sendMood(emoji, note: note) })
         }
     }
+
+    /// My last mood that went, to go back to when the next ones don't.
+    @ObservationIgnored private var sharedMood: String?
+    @ObservationIgnored private var moodsOnTheirWay = 0
 
     // MARK: Linked devices
 
@@ -629,7 +665,8 @@ final class AppModel {
             return true
         } catch where Self.isOffline(error) {
             // No server and no phone nearby: it waits here and goes on its own when either is back.
-            guard (try? SecureChannel.enqueue(pending)) != nil else { return false }
+            let cutOff = [.timedOut, .networkConnectionLost].contains((error as? URLError)?.code)
+            guard (try? SecureChannel.enqueue(pending, mayHaveArrived: cutOff)) != nil else { return false }
             showLocal()
             // Say so and look for their phone now, without waiting for a refresh to fail.
             if connectionProblem == nil { connectionProblem = describe(error) } else { nearby.look() }
@@ -646,19 +683,32 @@ final class AppModel {
 
     /// Reacts to a message, shown at once; the same emoji again takes it back, as in Signal.
     func react(to message: ChatMessage, with emoji: String) async {
-        let previous = messages.first { $0.id == message.id }?.myReaction
-        let next = previous == emoji ? nil : emoji
-        setMyReaction(message.id, next)
+        let id = message.id
+        let shown = messages.first { $0.id == id }?.myReaction
+        let next = shown == emoji ? nil : emoji
+        reactions[id] = (count: (reactions[id]?.count ?? 0) + 1, sent: reactions[id].map { $0.sent } ?? shown)
+        defer {
+            reactions[id]?.count -= 1
+            if reactions[id]?.count == 0 { reactions[id] = nil }
+        }
+        setMyReaction(id, next)
         do {
-            try await SecureChannel.react(to: message.id, with: next, replacing: previous)
+            try await SecureChannel.react(to: id, with: next)
+            reactions[id]?.sent = next
         } catch {
-            setMyReaction(message.id, previous)
+            // Back to the last one that went, unless I've changed it again meanwhile.
+            let sent = reactions[id]?.sent
+            try? SecureChannel.undoReaction(to: id, with: next, sent: sent)
+            if messages.first(where: { $0.id == id })?.myReaction == next { setMyReaction(id, sent) }
             fail("Your reaction wasn't sent", error, retry: { [weak self] in
                 guard let self, let current = self.messages.first(where: { $0.id == message.id }) else { return }
                 await self.react(to: current, with: emoji)
             })
         }
     }
+
+    /// By message: how many of my reactions are on their way, and the last one that went.
+    @ObservationIgnored private var reactions: [String: (count: Int, sent: String?)] = [:]
 
     private func setMyReaction(_ id: String, _ emoji: String?) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
@@ -676,6 +726,9 @@ final class AppModel {
         do {
             try await SecureChannel.unsend(message)
             if let media = message.media { try? await API.deleteMedia(media.id) }
+        } catch ChannelError.mayHaveArrived {
+            showLocal()
+            fail("\(partnerName) may have your message", why: "It's deleted here, but a copy may already have reached their phone.")
         } catch {
             showLocal()
             fail("Your message wasn't deleted", why: Self.isGone(error) ? "It already reached \(partnerName)'s phone." : describe(error))
@@ -685,9 +738,13 @@ final class AppModel {
     /// Deletes my photo before it's opened; gone at once, back if it was opened meanwhile.
     func unsend(_ photo: PhotoInfo) async {
         withAnimation(Self.motion) { thread.removeAll { $0.id == photo.id } }
+        justSent.removeAll { $0.id == photo.id }
+        inFlight += 1
         do {
             try await API.unsendPhoto(photo.id)
+            landed()
         } catch {
+            landed()
             fail("Your photo wasn't deleted", why: Self.isGone(error) ? "\(partnerName) already opened it." : describe(error))
         }
         await refresh()
@@ -868,6 +925,7 @@ final class AppModel {
     /// Most seconds there's neither, and it touches nothing.
     func tickMessages() {
         let now = Date.now
+        let playOn = self.playOn || serverPlayOn != false
         let due = messages.contains { $0.vanished(playOn: playOn, now: now) }
         guard !newlySeen.isEmpty || due || security?.catchingUp ?? 0 > 0 else { return }
         let seen = newlySeen
@@ -921,7 +979,9 @@ final class AppModel {
         guard let jpeg = uploads.first(where: { $0.id == id })?.jpeg else { return }
         do {
             let playing = playOn
-            let photoID = try await SecureChannel.sendPhoto(jpeg)
+            let sealed = try uploads.first { $0.id == id }?.sealed ?? SecureChannel.SealedPhoto(jpeg)
+            changeUpload(id) { $0.sealed = sealed }
+            let photoID = try await SecureChannel.sendPhoto(sealed)
             // My own photo can't be fetched back (its key goes), so the backdrop is this copy.
             let image = playing && photoBackdrops ? await decoded(jpeg) : nil
             let sent = PhotoInfo(id: photoID, from: me, at: .now, openedAt: nil, play: playing)
@@ -989,17 +1049,17 @@ final class AppModel {
         }
     }
 
-    /// Tells the server about photos opened from preloaded bytes. Kept for later only when the
-    /// server can't be reached; any other answer (such as "already opened") settles it.
+    /// Tells the server about photos opened from preloaded bytes. Only its yes, or its "already opened"
+    /// (404), settles it. Anything else, such as a 502 while it restarts, is tried again: until the
+    /// server knows, it would list the photo as unopened.
     private func sendUnsentOpens() async {
         for id in unsentOpens.keys {
             do {
                 try await API.markOpened(id)
                 unsentOpens[id] = nil
-            } catch is URLError {
-            } catch {
+            } catch let error as API.Failure where error.status == 404 {
                 unsentOpens[id] = nil
-            }
+            } catch {}
         }
     }
 
@@ -1031,7 +1091,7 @@ final class AppModel {
         }
         inFlight += 1 // a refresh mid-download mustn't flip the tile back to "Tap to view"
         defer {
-            inFlight -= 1
+            landed()
             Task { await refresh() }
         }
         do {

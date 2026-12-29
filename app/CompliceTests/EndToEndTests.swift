@@ -145,6 +145,78 @@ final class EndToEndTests: XCTestCase {
         }
     }
 
+    /// Found by the TLA+ models (see /tla).
+    func testSendAgainWorksAndDeletedMeansNeverDelivered() async throws {
+        be("Tom"); try await SecureChannel.publishKeys()
+        be("Bella"); try await SecureChannel.publishKeys()
+        let write = { (text: String) in ChatMessage(id: UUID().uuidString, from: "Bella", text: text, at: .now) }
+        let tomHas = { (id: String) in try SecureChannel.status().messages.contains { $0.id == id } }
+
+        // Tom's receipt is lost. Sent again, his phone confirms again, though it handled the first copy.
+        let first = write("one")
+        try await SecureChannel.sendMessage(first)
+        be("Tom"); try await SecureChannel.receive(sendingReceipts: false)
+        try SecureChannel.conversation.change { $0.unsentReceipts = [] }
+        be("Bella"); try await SecureChannel.resend(first)
+        be("Tom"); try await SecureChannel.receive()
+        XCTAssertEqual(try SecureChannel.status().messages.count, 1)
+        be("Bella"); try await SecureChannel.receive()
+        XCTAssertNotNil(try SecureChannel.status().messages.first { $0.id == first.id }?.deliveredAt)
+
+        // Tom's phone has fetched it but not said so yet: too late to delete.
+        let fetched = write("two")
+        try await SecureChannel.sendMessage(fetched)
+        be("Tom"); let inbox = try await API.inbox()
+        be("Bella")
+        do {
+            try await SecureChannel.unsend(fetched)
+            XCTFail("a message on Tom's phone was taken back")
+        } catch let error as API.Failure {
+            XCTAssertEqual(error.status, 404)
+        }
+        be("Tom"); try await SecureChannel.receive(inbox)
+        XCTAssertTrue(try tomHas(fetched.id))
+
+        // The server had it but its answer never came, so it waits to go again: deleting it takes the server's copy too.
+        be("Bella")
+        let cutOff = write("three")
+        try await SecureChannel.send(.message(cutOff))
+        try SecureChannel.enqueue(cutOff, mayHaveArrived: true)
+        try await SecureChannel.unsend(cutOff)
+        be("Tom"); try await SecureChannel.receive()
+        XCTAssertFalse(try tomHas(cutOff.id))
+
+        // During a flush: one deleted on its way is taken back, and one written meanwhile goes too.
+        be("Bella")
+        let (gone, late) = (write("four"), write("five"))
+        try SecureChannel.enqueue(gone)
+        var sends = 0
+        SecureChannel.direct = { _, _ in
+            sends += 1
+            if sends == 2 { // the first is "what's coming", then the message
+                try? SecureChannel.conversation.change { $0.outbox?.removeAll { $0.id == gone.id } } // as `unsend` does
+                try? SecureChannel.enqueue(late)
+            }
+            return false
+        }
+        defer { SecureChannel.direct = nil }
+        let tooLate = try await SecureChannel.flushOutbox()
+        SecureChannel.direct = nil
+        XCTAssertTrue(tooLate.isEmpty)
+        XCTAssertEqual(try SecureChannel.status().queued, [], "nothing is left waiting")
+        be("Tom"); try await SecureChannel.receive()
+        XCTAssertFalse(try tomHas(gone.id))
+        XCTAssertTrue(try tomHas(late.id))
+
+        // A photo sent twice, since the first answer was lost, is there once.
+        be("Bella")
+        let photo = try SecureChannel.SealedPhoto(Data("photo".utf8))
+        try await SecureChannel.sendPhoto(photo)
+        try await SecureChannel.sendPhoto(photo)
+        let thread = try await API.sync().thread
+        XCTAssertEqual(thread.filter { $0.id == photo.id }.count, 1)
+    }
+
     func testNearbyPhonesTalkWithoutTheServer() async throws {
         be("Tom"); try await SecureChannel.publishKeys()
         be("Bella"); try await SecureChannel.publishKeys()

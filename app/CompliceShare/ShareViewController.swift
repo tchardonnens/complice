@@ -26,6 +26,8 @@ private struct ShareView: View {
     let done: () -> Void
 
     @State private var jpeg: Data?
+    /// What the first Send sealed: sending again sends the same photo.
+    @State private var sealed: SecureChannel.SealedPhoto?
     @State private var status: String?
     @State private var sending = false
 
@@ -77,7 +79,9 @@ private struct ShareView: View {
         sending = true
         defer { sending = false }
         do {
-            try await SecureChannel.sendPhoto(jpeg)
+            let photo = try sealed ?? SecureChannel.SealedPhoto(jpeg)
+            sealed = photo
+            try await SecureChannel.sendPhoto(photo)
             done()
         } catch {
             status = error.localizedDescription

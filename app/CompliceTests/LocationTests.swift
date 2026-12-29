@@ -74,6 +74,8 @@ final class LocationTests: XCTestCase {
     func testMovesTravelAsTheirOwnPayloadAndReplaceOnTheServer() throws {
         let move = Payload.location(id: "m1", location: Location(latitude: 1, longitude: 2, at: t0, liveUntil: t0 + 60))
         XCTAssertEqual(move.replaces, "location-m1")
+        let stop = Location(latitude: 1, longitude: 2, at: t0, liveUntil: t0 + 60, stoppedAt: t0 + 30)
+        XCTAssertNil(Payload.location(id: "m1", location: stop).replaces, "a late position mustn't take the stop's place")
         guard case .locatedElsewhere(let id, _) = move.forMyOtherDevices else { return XCTFail("my Mac should follow") }
         XCTAssertEqual(id, "m1")
         XCTAssertFalse(move.isBetweenMyDevices)

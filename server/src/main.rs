@@ -49,7 +49,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, MutexGuard};
 
 /// A view-once photo. Until it's opened its encrypted bytes are in `<photos>/<id>.enc`; after,
 /// only this record stays (so the sender sees "Opened"), and the oldest opened ones are pruned.
@@ -148,6 +148,10 @@ struct Envelope {
     /// with the same key takes the waiting one's place (see `NewEnvelope::replaces`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces: Option<String>,
+    /// Its recipient has asked for it since the server started: it can't be taken back any more.
+    /// Never saved nor sent.
+    #[serde(skip)]
+    fetched: bool,
 }
 
 #[derive(Deserialize)]
@@ -283,6 +287,11 @@ struct Store {
     /// couple -> name -> device id (2 and up) -> a device linked to that person's phone
     #[serde(default)]
     linked: HashMap<String, HashMap<String, BTreeMap<u32, Linked>>>,
+    /// couple -> name -> the number their last linked device got. A number isn't given again after
+    /// an unlink: the partner's phone still has its Signal session with the old device under it,
+    /// and would encrypt for that one.
+    #[serde(default)]
+    last_device: HashMap<String, HashMap<String, u32>>,
 }
 
 struct App {
@@ -524,7 +533,7 @@ async fn send_photo(State(app): State<Arc<App>>, Extension(member): Extension<Me
     if body.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty photo"));
     }
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let id = match chosen {
         // It becomes a file name: only letters, digits and dashes.
         Some(id) if valid_id(&id) => id,
@@ -551,7 +560,7 @@ async fn register_device(State(app): State<Arc<App>>, Extension(member): Extensi
     }
     let name = member.name.clone();
     let device = Device { token: d.token, sandbox: d.sandbox };
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     if member.device != 1 {
         let linked = linked_mut(&mut store, code, &name, member.device).ok_or((StatusCode::NOT_FOUND, "this device was unlinked"))?;
         if linked.push.as_ref() == Some(&device) {
@@ -575,7 +584,7 @@ async fn register_device(State(app): State<Arc<App>>, Extension(member): Extensi
 /// Photos the partner sent that I haven't opened yet, oldest first.
 async fn pending_photos(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Photo>>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let store = app.store.lock().await;
+    let store = app.lock(&member).await?;
     Ok(Json(waiting_for(&store, code, me)))
 }
 
@@ -583,7 +592,7 @@ async fn pending_photos(State(app): State<Arc<App>>, Extension(member): Extensio
 /// before the tap. Still sealed: the key is only on the phones. Opening is POST /photos/{id}/open.
 async fn download_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<impl IntoResponse, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let store = app.store.lock().await;
+    let store = app.lock(&member).await?;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
     let list = store.photos.get(code).ok_or(gone)?;
@@ -600,7 +609,7 @@ async fn download_photo(State(app): State<Arc<App>>, Extension(member): Extensio
 /// Returns the bytes too, unless `mark_only` (the phone downloaded them ahead of the tap).
 async fn open_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(OpenQuery { mark_only }): Query<OpenQuery>) -> Result<Response, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let gone = (StatusCode::NOT_FOUND, "no such photo, or it was already opened");
     let list = store.photos.get_mut(code).ok_or(gone)?;
@@ -638,7 +647,7 @@ async fn publish_keys(State(app): State<Arc<App>>, Extension(member): Extension<
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     check_bundle(&bundle)?;
     let me = me.to_string();
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     if member.device != 1 {
         // A linked device speaks as its person: same identity, so the partner's safety number holds.
         let phone = store.keys.get(code).and_then(|k| k.get(&me)).map(|b| b.identity_key.clone());
@@ -658,7 +667,7 @@ async fn publish_keys(State(app): State<Arc<App>>, Extension(member): Extension<
 
 async fn add_prekeys(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(more): Json<Vec<OneTimeKey>>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let bundle = bundle_mut(&mut store, code, me, member.device).ok_or((StatusCode::NOT_FOUND, "publish your keys first"))?;
     bundle.prekeys.extend(more);
     let excess = bundle.prekeys.len().saturating_sub(MAX_PREKEYS);
@@ -670,7 +679,7 @@ async fn add_prekeys(State(app): State<Arc<App>>, Extension(member): Extension<M
 
 async fn partner_keys(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<PartnerKeys>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let none = (StatusCode::NOT_FOUND, "your partner hasn't set up encryption yet");
     let name = partner_name(&store, code, me).ok_or(none)?;
     let bundle = store.keys.get_mut(code).and_then(|k| k.get_mut(&name)).ok_or(none)?;
@@ -682,7 +691,7 @@ async fn partner_keys(State(app): State<Arc<App>>, Extension(member): Extension<
 /// Whether my keys are published and how many one-time prekeys remain (the app tops them up).
 async fn key_count(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let store = app.store.lock().await;
+    let store = app.lock(&member).await?;
     let mine = bundle_of(&store, code, me, member.device);
     Ok(Json(json!({ "published": mine.is_some(), "prekeys": mine.map_or(0, |b| b.prekeys.len()) })))
 }
@@ -693,7 +702,7 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
     if !matches!(e.kind, 2 | 3) || e.body.is_empty() || e.body.len() > 64 * 1024 {
         return Err((StatusCode::BAD_REQUEST, "malformed message"));
     }
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let to = match e.to {
         Some(to) if to == from || partner_name(&store, code, &from).as_ref() == Some(&to) => to,
         Some(_) => return Err((StatusCode::NOT_FOUND, "no such person in this couple")),
@@ -713,7 +722,7 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
     }
     // An id that isn't valid only means the envelope can't be taken back: it's still delivered.
     let id = e.id.filter(|id| valid_id(id)).unwrap_or_else(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device), replaces });
+    queue.push(Envelope { id, from: from.clone(), at: now(), kind: e.kind, body: e.body, device: Some(member.device), replaces, fetched: false });
     app.save(&store).await?;
     app.changed(code, &member.name, member.device);
     // Only the device it's for: an app that sends to every device would otherwise push each one N times.
@@ -723,17 +732,14 @@ async fn send_envelope(State(app): State<Arc<App>>, Extension(member): Extension
     Ok(StatusCode::CREATED)
 }
 
-/// Takes back my envelope while it still waits in my partner's inbox. 404 once their phone has it.
+/// Takes back my envelope while it still waits in my partner's inbox. 404 once their phone has
+/// fetched it.
 async fn unsend_envelope(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(UnsendQuery { copies }): Query<UnsendQuery>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let to = partner_name(&store, code, me).ok_or((StatusCode::NOT_FOUND, "no partner"))?;
-    let waiting = device_ids(&store, code, &to)
-        .into_iter()
-        .filter(|d| inbox_of(&store, code, &to, *d).is_some_and(|q| q.iter().any(|e| e.id == id && e.from == me)))
-        .count();
     // One of their devices already has it: it can't be taken back any more.
-    if waiting == 0 || waiting < copies.unwrap_or(1) {
+    if !can_take_back(&store, code, &to, &id, me, copies.unwrap_or(1)) {
         return Err((StatusCode::NOT_FOUND, "already delivered"));
     }
     // Every waiting copy goes: the partner's, and the one for my own other devices.
@@ -751,24 +757,45 @@ async fn unsend_envelope(State(app): State<Arc<App>>, Extension(member): Extensi
 /// Deletes my photo while it's unopened: its record and its bytes. 404 once it was opened.
 async fn unsend_photo(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let list = store.photos.get_mut(code).ok_or((StatusCode::NOT_FOUND, "already opened"))?;
     let before = list.len();
     list.retain(|p| !(p.id == id && p.from == me && p.opened_at.is_none()));
     if list.len() == before {
         return Err((StatusCode::NOT_FOUND, "already opened"));
     }
+    // Saved first: if the server stops in between, no photo is listed that can't be opened.
+    app.save(&store).await?;
     // Only ids from this couple's list reach the filesystem, so `id` can't name another path.
     let _ = fs::remove_file(app.photo_path(&id));
-    app.save(&store).await?;
     app.changed(code, me, member.device);
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Removes every copy of envelope `id` that `me` sent (a resend reuses the id); whether any was there.
+/// Whether at least `copies` of `to`'s devices still wait for envelope `id`, and none has fetched it.
+fn can_take_back(store: &Store, code: &str, to: &str, id: &str, me: &str, copies: usize) -> bool {
+    let mut waiting = 0;
+    for device in device_ids(store, code, to) {
+        let mut found = inbox_of(store, code, to, device).into_iter().flatten().filter(|e| is_copy(e, id, me)).peekable();
+        waiting += found.peek().is_some() as usize;
+        if found.any(|e| e.fetched) {
+            return false;
+        }
+    }
+    waiting >= copies.max(1)
+}
+
+/// Whether `e` is what `me` sent under `id`, or sent again: a resend's id is `<id>-r<digits>` (older
+/// apps reuse the id itself).
+fn is_copy(e: &Envelope, id: &str, me: &str) -> bool {
+    let again = |rest: &str| rest.strip_prefix("-r").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    e.from == me && e.id.strip_prefix(id).is_some_and(|rest| rest.is_empty() || again(rest))
+}
+
+/// Removes every copy of envelope `id` that `me` sent; whether any was there.
 fn take_back(queue: &mut Vec<Envelope>, id: &str, me: &str) -> bool {
     let before = queue.len();
-    queue.retain(|e| !(e.id == id && e.from == me));
+    queue.retain(|e| !is_copy(e, id, me));
     queue.len() < before
 }
 
@@ -784,15 +811,26 @@ fn valid_id(id: &str) -> bool {
 
 /// Ciphertexts waiting for me, oldest first. They stay until I acknowledge them.
 async fn read_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Envelope>>, Error> {
-    let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let store = app.store.lock().await;
-    Ok(Json(inbox_of(&store, code, me, member.device).cloned().unwrap_or_default()))
+    let mut store = app.lock(&member).await?;
+    Ok(Json(hand_over(&mut store, &member)))
+}
+
+/// The device's queue as it's sent to it. From here its messages can't be taken back: they may
+/// already be on its screen, even though it hasn't acknowledged them yet.
+fn hand_over(store: &mut Store, member: &Member) -> Vec<Envelope> {
+    // Looked up first: a device with no queue yet doesn't get an empty one saved for it.
+    if inbox_of(store, &member.couple, &member.name, member.device).is_none() {
+        return vec![];
+    }
+    let Some(queue) = inbox_mut(store, &member.couple, &member.name, member.device) else { return vec![] };
+    queue.iter_mut().for_each(|e| e.fetched = true);
+    queue.clone()
 }
 
 /// Deletes the ciphertexts I've processed. Acknowledging an id twice is harmless.
 async fn ack_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Json(Ack { ids }): Json<Ack>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     if let Some(queue) = inbox_mut(&mut store, code, me, member.device) {
         queue.retain(|e| !ids.contains(&e.id));
         app.save(&store).await?;
@@ -803,35 +841,36 @@ async fn ack_inbox(State(app): State<Arc<App>>, Extension(member): Extension<Mem
 /// Every photo of the couple, both directions, oldest first: the app shows them as a conversation.
 /// Everything a refresh needs, in one request: my inbox, the photo thread, Play Mood, and how many
 /// of my one-time prekeys are left (the phone tops them up below a threshold).
-async fn sync(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Json<Value> {
+async fn sync(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let store = app.store.lock().await;
-    Json(json!({
-        "inbox": inbox_of(&store, code, me, member.device).cloned().unwrap_or_default(),
+    let mut store = app.lock(&member).await?;
+    let inbox = hand_over(&mut store, &member);
+    Ok(Json(json!({
+        "inbox": inbox,
         "thread": store.photos.get(code).cloned().unwrap_or_default(),
         "play": store.play.get(code).cloned().unwrap_or_default(),
         "prekeys": bundle_of(&store, code, me, member.device).map_or(0, |b| b.prekeys.len()),
         // Which device this is, and every device in the couple, for an app that sends to each; older apps ignore them.
         "device": member.device,
         "devices": all_devices(&store, code),
-    }))
+    })))
 }
 
 async fn photo_thread(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Vec<Photo>>, Error> {
     let code = member.couple.as_str();
-    Ok(Json(app.store.lock().await.photos.get(code).cloned().unwrap_or_default()))
+    Ok(Json(app.lock(&member).await?.photos.get(code).cloned().unwrap_or_default()))
 }
 
 async fn get_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
     let code = member.couple.as_str();
-    Ok(Json(app.store.lock().await.play.get(code).cloned().unwrap_or_default()))
+    Ok(Json(app.lock(&member).await?.play.get(code).cloned().unwrap_or_default()))
 }
 
 /// "I want Play Mood": invites the partner, or starts it if the partner already invited me.
 async fn start_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let me = me.to_string();
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let play = store.play.entry(code.into()).or_default();
     let change = want_play(play, &me, now());
     let state = play.clone();
@@ -850,7 +889,7 @@ async fn start_play(State(app): State<Arc<App>>, Extension(member): Extension<Me
 async fn stop_play(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Play>, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let me = me.to_string();
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let Some(mut play) = store.play.remove(code) else { return Ok(Json(Play::Off)) };
     let body = match &play {
         Play::Off => None,
@@ -874,7 +913,7 @@ async fn stop_play(State(app): State<Arc<App>>, Extension(member): Extension<Mem
 async fn request_save(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let me = me.to_string();
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let play_on = matches!(store.play.get(code), Some(Play::On { .. }));
     let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from != me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
     if !(play_on && photo.play) {
@@ -895,7 +934,7 @@ async fn request_save(State(app): State<Arc<App>>, Extension(member): Extension<
 async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(id): Path<String>, Query(Answer { allow }): Query<Answer>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
     let me = me.to_string();
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let photo = store.photos.get_mut(code).and_then(|l| l.iter_mut().find(|p| p.id == id && p.from == me)).ok_or((StatusCode::NOT_FOUND, "no such photo"))?;
     if photo.save != Save::Requested {
         return Err((StatusCode::CONFLICT, "there's no save request to answer"));
@@ -911,11 +950,10 @@ async fn answer_save(State(app): State<Arc<App>>, Extension(member): Extension<M
 /// While the app is open: a text frame "changed" whenever this couple's moods or photos change, so
 /// the app refreshes. Frames carry no content; the app fetches it through the normal endpoints.
 async fn events(State(app): State<Arc<App>>, Extension(member): Extension<Member>, ws: WebSocketUpgrade) -> Result<impl IntoResponse, Error> {
-    let (code, me, device) = (member.couple.clone(), member.name.clone(), member.device);
     let rx = app.events.subscribe();
     Ok(ws.on_upgrade(move |socket| async move {
         app.metrics.sockets.fetch_add(1, Ordering::Relaxed);
-        forward_changes(socket, rx, &app, code, me, device).await;
+        forward_changes(socket, rx, &app, member).await;
         app.metrics.sockets.fetch_sub(1, Ordering::Relaxed);
     }))
 }
@@ -948,7 +986,13 @@ fn typing_frame(text: &str) -> Option<bool> {
     }
 }
 
-async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String, u32, Event)>, app: &App, code: String, me: String, device: u32) {
+async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(String, String, u32, Event)>, app: &App, member: Member) {
+    let Member { couple: code, name: me, device, .. } = member.clone();
+    // The app fetches as it opens the socket, maybe before the server listens for it: what changed
+    // in between would go unheard until the next change. One "changed" now covers it.
+    if socket.send(Message::Text(frame(Event::Changed).into())).await.is_err() {
+        return;
+    }
     // Pings keep idle proxies (Cloudflare cuts WebSockets silent for 100 s) from dropping the connection and reveal dead clients.
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     let mut typing = false;
@@ -956,6 +1000,8 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(Str
         tokio::select! {
             event = rx.recv() => match event {
                 Ok((couple, by, from, event)) if couple != code || !forwards(&by, from, event, &me, device) => {}
+                // Unlinked, replaced or gone since it connected: it hears nothing more.
+                Ok(_) if app.lock(&member).await.is_err() => break,
                 Ok((_, _, _, event)) => {
                     if socket.send(Message::Text(frame(event).into())).await.is_err() { break }
                 }
@@ -970,6 +1016,7 @@ async fn forward_changes(mut socket: WebSocket, mut rx: broadcast::Receiver<(Str
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
+                    if app.lock(&member).await.is_err() { break }
                     if let Some(on) = typing_frame(text.as_str()) {
                         typing = on;
                         app.typing(&code, &me, device, on);
@@ -995,6 +1042,17 @@ fn forwards(by: &str, from: u32, event: Event, me: &str, device: u32) -> bool {
 }
 
 impl App {
+    /// The store, for a request `member` signed. They're looked up again: between the signature check
+    /// and here, a request that came just before may have removed or replaced them, and what they'd
+    /// save would bring them back.
+    async fn lock(&self, member: &Member) -> Result<MutexGuard<'_, Store>, Error> {
+        let store = self.store.lock().await;
+        if find_member(&store, &member.key).as_ref() != Some(member) {
+            return Err((StatusCode::UNAUTHORIZED, UNPAIRED));
+        }
+        Ok(store)
+    }
+
     fn changed(&self, code: &str, by: &str, device: u32) {
         let _ = self.events.send((code.to_string(), by.to_string(), device, Event::Changed)); // Err only means no app is open right now
     }
@@ -1111,8 +1169,11 @@ struct Member {
     name: String,
     /// 1 for the person's phone, 2 and up for a linked device.
     device: u32,
+    /// The Ed25519 key that signed the request.
+    key: String,
 }
 
+const UNPAIRED: &str = "this phone isn't paired: open Complice to pair it";
 const OUTDATED: &str = "This version of Complice is out of date. Update it from TestFlight.";
 
 /// Every request except /health and /pair is signed by the phone's own Ed25519 key: the
@@ -1154,7 +1215,7 @@ fn verify(store: &Store, method: &str, path: &str, body: &[u8], key: &str, time:
     if now.abs_diff(at) > 300 {
         return Err((StatusCode::UNAUTHORIZED, "this phone's clock is more than 5 minutes off"));
     }
-    let member = find_member(store, key).ok_or((StatusCode::UNAUTHORIZED, "this phone isn't paired: open Complice to pair it"))?;
+    let member = find_member(store, key).ok_or((StatusCode::UNAUTHORIZED, UNPAIRED))?;
     let bad = (StatusCode::UNAUTHORIZED, "bad signature");
     let public: [u8; 32] = BASE64_STANDARD.decode(key).ok().and_then(|k| k.try_into().ok()).ok_or(bad)?;
     let signature: [u8; 64] = BASE64_STANDARD.decode(signature).ok().and_then(|s| s.try_into().ok()).ok_or(bad)?;
@@ -1168,12 +1229,12 @@ fn verify(store: &Store, method: &str, path: &str, body: &[u8], key: &str, time:
 // shortcut: scans every couple per request; fine for a handful of couples, index by key if that grows.
 fn find_member(store: &Store, key: &str) -> Option<Member> {
     store.members.iter().find_map(|(couple, names)| {
-        names.iter().find(|(_, k)| *k == key).map(|(name, _)| Member { couple: couple.clone(), name: name.clone(), device: 1 })
+        names.iter().find(|(_, k)| *k == key).map(|(name, _)| Member { couple: couple.clone(), name: name.clone(), device: 1, key: key.into() })
     })
     .or_else(|| {
         store.linked.iter().find_map(|(couple, names)| {
             names.iter().find_map(|(name, devices)| {
-                devices.iter().find(|(_, d)| d.key == key).map(|(id, _)| Member { couple: couple.clone(), name: name.clone(), device: *id })
+                devices.iter().find(|(_, d)| d.key == key).map(|(id, _)| Member { couple: couple.clone(), name: name.clone(), device: *id, key: key.into() })
             })
         })
     })
@@ -1217,7 +1278,7 @@ async fn invite(State(app): State<Arc<App>>, Extension(member): Extension<Member
     if !(16..=64).contains(&code.len()) {
         return Err((StatusCode::BAD_REQUEST, "the code must be 16-64 characters"));
     }
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     add_invite(&mut store, &hex(&Sha256::digest(&code)), member.couple, member.name, now())?;
     app.save(&store).await?;
     Ok(Json(json!({ "code": code })))
@@ -1241,14 +1302,15 @@ fn add_invite(store: &mut Store, hashed: &str, couple: String, by: String, now: 
 /// Signal keys, push token, queue and linked devices; once nobody is left, the whole couple goes,
 /// its photos included. A linked device removes only itself.
 async fn leave(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<StatusCode, Error> {
-    let mut store = app.store.lock().await;
-    for id in remove_member(&mut store, &member) {
+    let mut store = app.lock(&member).await?;
+    let photos = remove_member(&mut store, &member);
+    app.save(&store).await?; // before the files go, so no photo is listed without its bytes
+    for id in photos {
         let _ = fs::remove_file(app.photo_path(&id));
     }
     if members(&store, &member.couple).is_empty() {
         let _ = fs::remove_dir_all(media::couple_dir(&app.photos_dir, &member.couple));
     }
-    app.save(&store).await?;
     app.changed(&member.couple, &member.name, member.device);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1265,7 +1327,7 @@ fn remove_member(store: &mut Store, member: &Member) -> Vec<String> {
     store.devices.get_mut(couple).map(|m| m.remove(me));
     store.inbox.get_mut(couple).map(|m| m.remove(me));
     store.linked.get_mut(couple).map(|m| m.remove(me));
-    store.invites.retain(|_, i| !(i.couple == couple && i.by.as_deref() == Some(me)));
+    store.invites.retain(|_, i| !(i.couple == couple && (i.by.as_deref() == Some(me) || i.link.as_deref() == Some(me))));
     if !members(store, couple).is_empty() {
         return vec![];
     }
@@ -1274,6 +1336,7 @@ fn remove_member(store: &mut Store, member: &Member) -> Vec<String> {
     store.devices.remove(couple);
     store.inbox.remove(couple);
     store.linked.remove(couple);
+    store.last_device.remove(couple);
     store.play.remove(couple);
     store.invites.retain(|_, i| i.couple != couple);
     store.photos.remove(couple).unwrap_or_default().into_iter().map(|p| p.id).collect()
@@ -1286,7 +1349,7 @@ async fn link(State(app): State<Arc<App>>, Extension(member): Extension<Member>)
         return Err((StatusCode::FORBIDDEN, "link a device from your phone"));
     }
     let code = hex(&random::<16>());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     if device_ids(&store, &member.couple, &member.name).len() > MAX_LINKED {
         return Err((StatusCode::CONFLICT, "you've linked as many devices as Complice allows: unlink one first"));
     }
@@ -1327,16 +1390,30 @@ fn join_link(store: &mut Store, code: &str, key: &str, label: String, now: u64) 
     if devices.len() >= MAX_LINKED {
         return Err((StatusCode::CONFLICT, "you've linked as many devices as Complice allows: unlink one first"));
     }
-    let device = devices.keys().last().map_or(2, |d| d + 1);
+    let last = store.last_device.entry(couple.clone()).or_default().entry(name.clone()).or_insert(1);
+    let device = next_device(devices, *last);
+    *last = device;
     devices.insert(device, Linked { key: key.into(), label, ..Linked::default() });
     Ok((couple, name, device))
 }
 
+/// The number after the newest one given, skipping those in use. Signal's go up to 127; after that
+/// they start over.
+fn next_device(devices: &BTreeMap<u32, Linked>, last: u32) -> u32 {
+    let mut device = devices.keys().last().map_or(last, |d| last.max(*d));
+    loop {
+        device = if device >= 127 { 2 } else { device + 1 };
+        if !devices.contains_key(&device) {
+            return device;
+        }
+    }
+}
+
 /// Every device in the couple, phones included: an app sends each message to each of them.
-async fn linked_devices(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Json<Value> {
+async fn linked_devices(State(app): State<Arc<App>>, Extension(member): Extension<Member>) -> Result<Json<Value>, Error> {
     let code = member.couple.as_str();
-    let store = app.store.lock().await;
-    Json(json!({ "you": member.device, "devices": all_devices(&store, code) }))
+    let store = app.lock(&member).await?;
+    Ok(Json(json!({ "you": member.device, "devices": all_devices(&store, code) })))
 }
 
 fn all_devices(store: &Store, code: &str) -> Vec<Value> {
@@ -1355,7 +1432,7 @@ fn all_devices(store: &Store, code: &str) -> Vec<Value> {
 /// Unlinks one of my linked devices (from any of my devices, the unlinked one included).
 async fn unlink(State(app): State<Arc<App>>, Extension(member): Extension<Member>, Path(device): Path<u32>) -> Result<StatusCode, Error> {
     let (code, me) = (member.couple.as_str(), member.name.as_str());
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     let removed = store.linked.get_mut(code).and_then(|m| m.get_mut(me)).and_then(|d| d.remove(&device));
     if removed.is_none() {
         return Err((StatusCode::NOT_FOUND, "no such linked device"));
@@ -1372,7 +1449,7 @@ async fn device_keys(State(app): State<Arc<App>>, Extension(member): Extension<M
     if name == member.name && device == member.device {
         return Err((StatusCode::BAD_REQUEST, "that's this device"));
     }
-    let mut store = app.store.lock().await;
+    let mut store = app.lock(&member).await?;
     if !members(&store, code).contains(name.as_str()) {
         return Err((StatusCode::NOT_FOUND, "no such person in this couple"));
     }
@@ -1655,7 +1732,7 @@ mod tests {
 
     #[test]
     fn only_my_waiting_envelope_is_taken_back() {
-        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None, replaces: None };
+        let e = |id: &str, from: &str| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: None, replaces: None, fetched: false };
         let mut queue = vec![e("m1", "Tom"), e("m1", "Tom"), e("m2", "Tom"), e("m1", "Bella")];
         assert!(take_back(&mut queue, "m1", "Tom"));
         assert_eq!(queue.iter().map(|e| (e.id.as_str(), e.from.as_str())).collect::<Vec<_>>(), [("m2", "Tom"), ("m1", "Bella")]);
@@ -1720,7 +1797,7 @@ mod tests {
         assert_eq!(pair(&mut s, "code", "bella", "k-bella", false, 0), Ok(couple.clone()));
         assert!(s.invites.is_empty(), "both phones are in: the code is forgotten");
         assert_eq!(pair(&mut s, "code", "eve", "k-eve", false, 0), Err((StatusCode::FORBIDDEN, INVALID_CODE)));
-        assert_eq!(find_member(&s, "k-bella"), Some(Member { couple, name: "bella".into(), device: 1 }));
+        assert_eq!(find_member(&s, "k-bella"), Some(Member { couple, name: "bella".into(), device: 1, key: "k-bella".into() }));
     }
 
     #[test]
@@ -1753,7 +1830,7 @@ mod tests {
         s.linked.entry(couple.clone()).or_default().entry("tom".into()).or_default().insert(2, Linked { key: "k-mac".into(), label: "Mac".into(), bundle: None, inbox: vec![], push: None });
         s.photos.insert(couple.clone(), vec![Photo { id: "p1".into(), from: "tom".into(), ..Default::default() }]);
         add_invite(&mut s, "tom-invite", couple.clone(), "tom".into(), 0).unwrap();
-        let me = |name: &str, device| Member { couple: couple.clone(), name: name.into(), device };
+        let me = |name: &str, device| Member { couple: couple.clone(), name: name.into(), device, key: String::new() };
 
         assert!(remove_member(&mut s, &me("tom", 2)).is_empty());
         assert!(s.linked[&couple]["tom"].is_empty(), "a Mac leaving removes only itself");
@@ -1808,7 +1885,7 @@ mod tests {
             BASE64_STANDARD.encode(secret.sign(signed_message(method, path, time, body).as_bytes()).to_bytes())
         };
         let sig = sign("POST", "/inbox", "1000", b"{}");
-        assert_eq!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1010), Ok(Member { couple: "c".into(), name: "tom".into(), device: 1 }));
+        assert_eq!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1010), Ok(Member { couple: "c".into(), name: "tom".into(), device: 1, key: key.clone() }));
         assert!(verify(&s, "POST", "/inbox", b"{\"x\":1}", &key, "1000", &sig, 1010).is_err(), "a changed body");
         assert!(verify(&s, "POST", "/inbox/ack", b"{}", &key, "1000", &sig, 1010).is_err(), "a different path");
         assert!(verify(&s, "POST", "/inbox", b"{}", &key, "1000", &sig, 1400).is_err(), "too old");
@@ -1910,7 +1987,7 @@ mod tests {
         assert_eq!(join_link(&mut s, "l1", "k-tom", "".into(), 10).unwrap_err().0, StatusCode::CONFLICT, "a phone's key");
         link(&mut s, "l2");
         assert!(join_link(&mut s, "l2", "k-late", "".into(), 601).is_err(), "expired");
-        assert_eq!(find_member(&s, "k-mac"), Some(Member { couple: couple.clone(), name: "tom".into(), device: 2 }));
+        assert_eq!(find_member(&s, "k-mac"), Some(Member { couple: couple.clone(), name: "tom".into(), device: 2, key: "k-mac".into() }));
         assert_eq!(device_ids(&s, &couple, "tom"), [1, 2]);
         assert_eq!(names(&s, &couple), ["bella", "tom"], "a linked device isn't a third person");
         for (i, code) in ["l3", "l4", "l5"].into_iter().enumerate() {
@@ -1927,7 +2004,7 @@ mod tests {
         pair(&mut s, "code", "bella", "k-bella", false, 0).unwrap();
         s.invites.insert("l".into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
         join_link(&mut s, "l", "k-mac", "".into(), 0).unwrap();
-        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: None };
+        let e = |id: &str| Envelope { id: id.into(), from: "bella".into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: None, fetched: false };
         inbox_mut(&mut s, &couple, "tom", 1).unwrap().push(e("to-phone"));
         inbox_mut(&mut s, &couple, "tom", 2).unwrap().push(e("to-mac"));
         assert!(inbox_mut(&mut s, &couple, "tom", 3).is_none(), "no such device");
@@ -1959,7 +2036,7 @@ mod tests {
 
     #[test]
     fn a_newer_live_location_takes_the_waiting_ones_place() {
-        let e = |id: &str, from: &str, replaces: Option<&str>| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: replaces.map(Into::into) };
+        let e = |id: &str, from: &str, replaces: Option<&str>| Envelope { id: id.into(), from: from.into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: replaces.map(Into::into), fetched: false };
         let mut queue = vec![e("m1", "tom", None), e("l1", "tom", Some("location-a")), e("l2", "tom", Some("location-b")), e("x", "bella", Some("location-a"))];
         drop_replaced(&mut queue, "tom", "location-a");
         assert_eq!(queue.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["m1", "l2", "x"], "only Tom's waiting copy of that location goes");
@@ -1975,5 +2052,98 @@ mod tests {
         assert_eq!(store.inbox["c"]["tom"][0].device, None);
         let json = serde_json::to_string(&store.inbox["c"]["tom"][0]).unwrap();
         assert!(!json.contains("device"), "an envelope without a device looks as it did");
+    }
+
+    // What the TLA+ models in /tla found.
+
+    fn couple(s: &mut Store) -> String {
+        let couple = pair(s, "code", "tom", "k-tom", true, 0).unwrap();
+        pair(s, "code", "bella", "k-bella", false, 0).unwrap();
+        couple
+    }
+
+    fn link_mac(s: &mut Store, couple: &str, key: &str) -> u32 {
+        s.invites.insert(key.into(), Invite { couple: couple.into(), by: None, expires: Some(600), link: Some("tom".into()) });
+        join_link(s, key, key, "Mac".into(), 0).unwrap().2
+    }
+
+    #[test]
+    fn a_relinked_mac_never_takes_the_number_of_an_unlinked_one() {
+        let mut s = Store::default();
+        let couple = couple(&mut s);
+        assert_eq!(link_mac(&mut s, &couple, "mac-a"), 2);
+        s.linked.get_mut(&couple).unwrap().get_mut("tom").unwrap().remove(&2);
+        assert_eq!(link_mac(&mut s, &couple, "mac-b"), 3, "2 still has the old Mac's session on Bella's phone");
+        s.last_device.clear(); // a store from before numbers were remembered
+        assert_eq!(link_mac(&mut s, &couple, "mac-c"), 4);
+        s.last_device.get_mut(&couple).unwrap().insert("tom".into(), 127);
+        assert_eq!(link_mac(&mut s, &couple, "mac-d"), 2, "Signal's numbers stop at 127");
+    }
+
+    #[test]
+    fn a_link_code_goes_with_the_phone_that_made_it() {
+        let mut s = Store::default();
+        let couple = couple(&mut s);
+        s.invites.insert("l".into(), Invite { couple: couple.clone(), by: None, expires: Some(600), link: Some("tom".into()) });
+        let tom = find_member(&s, "k-tom").unwrap();
+        remove_member(&mut s, &tom);
+        assert!(join_link(&mut s, "l", "k-mac", "".into(), 0).is_err(), "no Mac for someone who left");
+    }
+
+    #[test]
+    fn only_what_nobody_fetched_is_taken_back_and_a_resend_goes_too() {
+        let mut s = Store::default();
+        let couple = couple(&mut s);
+        let id = "1F20F295-E950-440C-A1A8-49E625A9C031";
+        let put = |s: &mut Store, id: String| {
+            inbox_mut(s, &couple, "bella", 1).unwrap().push(Envelope { id, from: "tom".into(), at: 0, kind: 2, body: "b".into(), device: Some(1), replaces: None, fetched: false })
+        };
+        assert!(!can_take_back(&s, &couple, "bella", id, "tom", 1), "nothing there");
+        put(&mut s, id.into());
+        put(&mut s, format!("{id}-r1798508400"));
+        put(&mut s, format!("{id}-other"));
+        assert!(can_take_back(&s, &couple, "bella", id, "tom", 1));
+        assert!(!can_take_back(&s, &couple, "bella", id, "tom", 2), "one of her devices already has it");
+        let bella = find_member(&s, "k-bella").unwrap();
+        assert_eq!(hand_over(&mut s, &bella).len(), 3);
+        assert!(!can_take_back(&s, &couple, "bella", id, "tom", 1), "her phone has asked for it: it may be on her screen");
+        assert!(take_back(inbox_mut(&mut s, &couple, "bella", 1).unwrap(), id, "tom"));
+        assert_eq!(s.inbox[&couple]["bella"].len(), 1, "both copies go, another id stays");
+        let json = serde_json::to_string(&s.inbox[&couple]["bella"][0]).unwrap();
+        assert!(!json.contains("fetched"), "phones and the data file never see it");
+    }
+
+    fn app(store: Store) -> App {
+        let dir = env::temp_dir().join(format!("complice-test-{}", hex(&random::<8>())));
+        fs::create_dir_all(&dir).unwrap();
+        App {
+            store: Mutex::new(store),
+            path: dir.join("store.json").display().to_string(),
+            photos_dir: dir.display().to_string(),
+            http: reqwest::Client::new(),
+            apns: None,
+            apns_jwt: Mutex::new(None),
+            apns_topic: String::new(),
+            events: broadcast::channel(8).0,
+            provisions: Mutex::new(HashMap::new()),
+            signups_open: true,
+            metrics: Metrics::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_signed_just_before_its_phone_was_replaced_changes_nothing() {
+        let mut s = Store::default();
+        let couple = couple(&mut s);
+        let old = find_member(&s, "k-bella").unwrap(); // her old phone's request has passed the signature check
+        add_invite(&mut s, "invite", couple.clone(), "tom".into(), 0).unwrap();
+        pair(&mut s, "invite", "bella", "k-new", false, 0).unwrap();
+        let new = find_member(&s, "k-new").unwrap();
+        let app = Arc::new(app(s));
+        let late = publish_keys(State(app.clone()), Extension(old), Json(bundle(1))).await;
+        assert_eq!(late, Err((StatusCode::UNAUTHORIZED, UNPAIRED)));
+        assert!(app.store.lock().await.keys.is_empty(), "the old phone's keys don't stand in for the new one's");
+        assert_eq!(publish_keys(State(app.clone()), Extension(new), Json(bundle(1))).await, Ok(StatusCode::NO_CONTENT));
+        let _ = fs::remove_dir_all(&app.photos_dir);
     }
 }
